@@ -72,11 +72,12 @@ def identifier(kind, value):
     return "L" + str(int(sha256(f"{kind}:{value}".encode()).hexdigest()[:15], 16))
 
 
-def record(kind, key, title, abstract, year, journal, authors, raw_doi, date, **extra):
+def record(kind, key, title, abstract, year, journal, authors, raw_doi, date, *, exact=False, **extra):
     title, abstract = clean(title), clean(abstract)
-    if not title or not abstract or not key or not re.fullmatch(r"\d{4}", str(year)):
+    year = int(year) if re.fullmatch(r"\d{4}", str(year)) else None
+    if not title or not key or (not exact and (not abstract or year is None)):
         return None
-    return dict(id=identifier(kind, key), title=title, abstract=abstract, year=int(year),
+    return dict(id=identifier(kind, key), title=title, abstract=abstract, year=year,
                 journal=clean(journal), authors=[clean(a) for a in authors if a], doi=doi(raw_doi),
                 date=date, available=False, **extra)
 
@@ -94,7 +95,7 @@ def s2_get(path, params, **opts):
         headers={"x-api-key": key}, timeout=(30, 30), allow_redirects=False, **opts))
 
 
-def s2_row(row):
+def s2_row(row, *, exact=False):
     refs = row.get("externalIds") or {}
     types = row.get("publicationTypes") or []
     key = row.get("paperId") or ""
@@ -104,13 +105,15 @@ def s2_row(row):
     pmid = str(refs.get("PubMed") or "")
     return record("s2", key, row.get("title"), row.get("abstract"), row.get("year"), row.get("venue"),
                   [a.get("name") for a in row.get("authors") or []], refs.get("DOI"), row.get("publicationDate"),
-                  s2_id=key, pmcid="PMC"+pmcid if pmcid.isdigit() else "", pmid=pmid if pmid.isdigit() else "",
+                  exact=exact, s2_id=key, pmcid="PMC"+pmcid if pmcid.isdigit() else "", pmid=pmid if pmid.isdigit() else "",
                   preprint="Preprint" in types or (bool(refs.get("ArXiv")) and not row.get("venue")))
 
 
+S2_FIELDS = "title,year,abstract,authors,venue,publicationDate,externalIds,publicationTypes"
+
+
 def semantic_scholar(query, size, offset, years, **opts):
-    params = dict(query=query, limit=size, offset=offset,
-                  fields="title,year,abstract,authors,venue,publicationDate,externalIds,publicationTypes")
+    params = dict(query=query, limit=size, offset=offset, fields=S2_FIELDS)
     if years:
         params["year"] = f"{years[0] or ''}-{years[1]}"
     data = s2_get("/search", params, **opts)

@@ -1,5 +1,6 @@
 *
 !app.py
+!batch_export.py
 !library.py
 !providers.py
 !chemcrow_tools/

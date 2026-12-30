@@ -57,7 +57,7 @@ def retry_after_seconds(value):
 
 
 def retry_read(operation, *, log=None, can_retry=None):
-    """Retry only the failed GET, including its stream, never the model or the whole batch."""
+    """Retry only the failed read, never a model invocation or a whole search."""
     delays = (2, 4)
     for attempt in range(len(delays) + 1):
         try:
@@ -91,7 +91,7 @@ def network_error(service, exc):
     return error(f"{service} {message} ({type(exc).__name__})")
 
 
-def request(service, method, url, *, timeout=(10, 120), **kwargs):
+def request(service, method, url, *, timeout=(10, 120), read_only=False, **kwargs):
     try:
         response = requests.request(method, url, timeout=timeout, **kwargs)
     except requests.RequestException as exc:
@@ -99,7 +99,7 @@ def request(service, method, url, *, timeout=(10, 120), **kwargs):
     if response.status_code != 200:
         code = response.status_code
         with response:
-            if method == "GET" and code in (408, 429, 500, 502, 503, 504):
+            if (method == "GET" or read_only) and code in (408, 429, 500, 502, 503, 504):
                 if code == 429 and service.startswith("OpenAlex"):
                     try:
                         body = response.json()

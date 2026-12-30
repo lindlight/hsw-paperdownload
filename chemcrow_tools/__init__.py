@@ -51,7 +51,7 @@ def scholar2result_llm(model, query):
     return " ".join(words)
 
 
-def normalize(row):
+def normalize(row, *, exact=False):
     """Screen by evidence regardless of access, including MED and PPR records."""
     pmcid = row.get("pmcid") or ""
     if pmcid and not re.fullmatch(r"PMC[1-9]\d{0,11}", pmcid):
@@ -66,7 +66,7 @@ def normalize(row):
     result = record("epmc", key, row.get("title"), row.get("abstractText"), row.get("pubYear"),
                     journal.get("title") or row.get("journalTitle") or (row.get("bookOrReportDetails") or {}).get("publisher"),
                     (row.get("authorString") or "").split(","), row.get("doi"), row.get("firstPublicationDate"),
-                    pmcid=pmcid, pmid=pmid if pmid.isdigit() else "",
+                    exact=exact, pmcid=pmcid, pmid=pmid if pmid.isdigit() else "",
                     epmc_ref=f"{source}/{ref}" if re.fullmatch(r"[A-Z]+/[A-Za-z0-9.-]+", f"{source}/{ref}") else "",
                     pmc_pdf=bool(pmcid and row.get("hasPDF") == "Y" and row.get("isOpenAccess") == "Y"),
                     preprint=source == "PPR" or any("preprint" in t.lower() for t in types))

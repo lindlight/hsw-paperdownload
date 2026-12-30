@@ -15,6 +15,8 @@ from contextlib import closing, contextmanager
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlsplit
 
+from batch_export import Batch, pdf_name
+from chemcrow_tools import doi_lookup
 from library import Library, dumps
 from providers import ApiError, BudgetError
 from settings import DATA, ROOT, config, digest
@@ -84,6 +86,9 @@ def state(qid, scope=""):
     cfg = query_config(qid or "original", recent.get(qid))
     with Library(cfg) as lib:
         papers = lib.results() if qid else []
+        for paper in papers:
+            if paper["pdf"] == "saved":
+                paper["pdf_filename"] = pdf_name(paper, set())
         total, included, pending = lib.totals() if qid else (0, 0, 0)
         history = [dict(id=k, question=v) for k, v in list(recent.items())[:30]]
         if not scope:
@@ -129,7 +134,11 @@ def change(data, scope=""):
             question = data["question"].strip()
             if not 1 <= len(question) <= 4000:
                 raise ValueError("请输入 1 至 4000 字的文献需求")
-            qid = scope + digest([scope, question] if scope else question)[:24]
+            identity = [scope, question] if scope else question
+            # Keep old topic runs for the same text separate from identifier results.
+            if doi_lookup.parse(question):
+                identity = ["doi", scope, question]
+            qid = scope + digest(identity)[:24]
             with closing(sqlite3.connect(DATA / "usage.sqlite", timeout=10)) as db, db:
                 db.execute("INSERT OR REPLACE INTO queries VALUES(?,?)", (qid, question))
         elif action in ("download", "resume", "retry") and (qid in recent or (not scope and qid == "original")):
@@ -197,17 +206,11 @@ class Handler(BaseHTTPRequestHandler):
         self.wfile.write(payload)
 
     def archive(self, cfg, ids):
-        if not ids:
-            raise ValueError("请选择文献")
         with Library(cfg) as lib, tempfile.TemporaryFile() as stream:
-            saved = {p["id"] for p in lib.results() if p["pdf"] == "saved"}
-            if not set(ids) <= saved:
-                raise ValueError("部分文件尚未下载")
+            batch = Batch(lib, ids)
             with zipfile.ZipFile(stream, "w") as archive:
-                for wid in dict.fromkeys(ids):
-                    file = lib.file_path(wid)
-                    archive.write(file, file.name)
-            self.headers_for(200, "application/zip", stream.tell(), "Literature-papers.zip")
+                batch.archive(archive)
+            self.headers_for(200, "application/zip", stream.tell(), batch.folder + ".zip")
             stream.seek(0)
             shutil.copyfileobj(stream, self.wfile)
 

@@ -2,7 +2,7 @@ const $ = id => document.getElementById(id)
 const form = document.querySelector("form")
 const question = $("question")
 const selected = new Set()
-const sourceNames = {keyword:"OpenAlex 关键词", semantic:"OpenAlex 语义", chemcrow:"Europe PMC",
+const sourceNames = {keyword:"OpenAlex 关键词", semantic:"OpenAlex 语义", openalex_doi:"OpenAlex DOI", chemcrow:"Europe PMC",
   europepmc:"Europe PMC", semantic_scholar:"Semantic Scholar"}
 
 function needsOpenAlex(p) {
@@ -10,7 +10,7 @@ function needsOpenAlex(p) {
 }
 
 let current = location.hash.slice(1)
-let state, timer, batch, sending = false
+let state, timer, batch, single, sending = false
 
 function element(tag, text, cls) {
   const node = document.createElement(tag)
@@ -35,23 +35,91 @@ async function request(url, body) {
   return result
 }
 
-function savedLink(ids) {
+function savedLink(ids, count) {
   const params = new URLSearchParams({id:current})
   for (const id of ids) params.append("paper", id)
-  const a = element("a", "保存 ZIP 文件（" + ids.length + " 篇）")
+  const a = element("a", "保存 ZIP（" + count + " 份 PDF 和 " + ids.length + " 条清单记录）")
   a.href = "/papers.zip?" + params
-  a.download = "Literature-papers.zip"
+  a.download = ""
   return a
 }
 
 function finishBatch() {
-  const saved = state.papers.filter(p => batch.includes(p.id) && p.pdf === "saved").map(p => p.id)
+  const papers = state.papers.filter(p => batch.includes(p.id))
   batch = null
-  if (!saved.length) return
-  const a = savedLink(saved)
+  if (!papers.length) return
+  const saved = papers.filter(p => p.pdf === "saved")
+  const a = savedLink(papers.map(p => p.id), saved.length)
   $("archive").replaceChildren(a)
-  for (const id of saved) selected.delete(id)
+  for (const p of saved) selected.delete(p.id)
   a.click()
+}
+
+function pdfUrl(p) {
+  return "/pdf/" + p.id + ".pdf?id=" + encodeURIComponent(current)
+}
+
+function pdfDialog(heading, message, source = "") {
+  $("pdfHeading").textContent = heading
+  $("pdfMessage").textContent = message
+  $("pdfSource").textContent = source
+  $("pdfSource").hidden = !source
+  $("pdfDialog").showModal()
+}
+
+$("pdfClose").onclick = () => $("pdfDialog").close()
+
+async function saveSingle(p, cached) {
+  sending = true
+  render()
+  try {
+    if (p?.pdf !== "saved") throw Error(p?.error || state.job.message || "未能获取 PDF，请重试")
+    $("notice").textContent = "正在接收 PDF…"
+    const response = await fetch(pdfUrl(p))
+    if (!response.ok || !response.headers.get("content-type")?.startsWith("application/pdf"))
+      throw Error("无法读取 PDF，请刷新后重试")
+    const file = await response.blob()
+    if (!file.size) throw Error("PDF 文件为空，请重试")
+    const url = URL.createObjectURL(file)
+    const a = element("a")
+    a.href = url
+    a.download = p.pdf_filename
+    document.body.append(a)
+    a.click()
+    a.remove()
+    setTimeout(() => URL.revokeObjectURL(url), 60000)
+    const origin = p.pdf_source || "未记录"
+    pdfDialog("PDF 已发送至浏览器", p.pdf_filename,
+      cached ? "本地缓存 · 原下载来源为 " + origin : "下载来源 · " + origin)
+  } catch (error) {
+    pdfDialog("下载失败", error.message)
+  } finally {
+    sending = false
+    render()
+  }
+}
+
+function pdfAction(p, lookupUrl) {
+  if (p.pdf === "lookup" && lookupUrl) {
+    const a = link("查找 PDF ↗", lookupUrl)
+    a.className = "pdfButton pdfAction"
+    a.title = "在新标签页打开论文详情"
+    return a
+  }
+  if (p.pdf === "missing" || p.pdf === "lookup") return element("span", "暂无 PDF", "missing")
+  const actions = element("div", null, "pdfAction")
+  const saved = p.pdf === "saved"
+  if (saved) {
+    if (p.pdf_source) actions.append(element("small", "下载来源 · " + p.pdf_source))
+    actions.append(link("打开 PDF ↗", pdfUrl(p)))
+  }
+  const active = single === p.id
+  const button = element("button", active ? "下载中…" : p.pdf === "failed" ? "重试下载" : "下载 PDF", "pdfButton")
+  button.type = "button"
+  button.disabled = state.busy || sending || Boolean(single)
+  button.onclick = () => saved ? saveSingle(p, true) : submit("download", null, p.id)
+  actions.append(button)
+  return actions
 }
 
 function toggle(p, checked) {
@@ -81,12 +149,13 @@ function selection() {
   $("selectText").textContent = capped ? "选满本批" : "全选"
   const saved = selected.size - used
   const details = []
+  if (selected.size) details.push("ZIP 内含按 DOI 命名的 PDF 和 CSV 清单")
   if (used) details.push("尝试获取 " + used + " 份 PDF")
   if (saved) details.push("复用本地 " + saved + " 份")
   if (capped) details.push("受本批数量或 OpenAlex 预算限制")
   if (needs.some(p => selected.has(p.id) && p.alternative_pdf))
     details.push("优先免费来源，未取得 PDF 时再尝试 OpenAlex")
-  if (needs.some(p => p.pdf === "lookup")) details.push("勾选下载时查找全文，可能查不到")
+  if (needs.some(p => p.pdf === "lookup")) details.push("「查找 PDF」打开论文页面，批量下载时自动查找全文")
   $("limit").textContent = details.join(" · ")
   $("download").disabled = locked || !selected.size
   $("download").textContent = selected.size ? "批量下载 PDF（" + selected.size + "）" : "批量下载 PDF"
@@ -110,8 +179,12 @@ function card(p) {
   if (Number.isFinite(p.score)) body.append(element("p","相关性 " + p.score + " / 100","score"))
   const sources = [...new Set(p.sources.map(s => sourceNames[s.route]).filter(Boolean))]
   body.append(title, element("p", [meta, p.preprint && "预印本", sources.join(" + ")].filter(Boolean).join("  ·  "), "meta"))
+  const doi = element("p", p.doi ? "DOI  " : "暂无 DOI", "doi")
+  const doiUrl = p.doi && "https://doi.org/" + p.doi.split("/").map(encodeURIComponent).join("/")
+  if (doiUrl) doi.append(link(p.doi, doiUrl))
+  body.append(doi)
   const reason = element("p",null,"reason")
-  reason.append(element("strong","入选理由"),document.createTextNode(p.reason || "人工纳入"))
+  reason.append(element("strong",state.targets.mode === "doi" ? "匹配依据" : "入选理由"),document.createTextNode(p.reason || "人工纳入"))
   body.append(reason)
   const links = element("div",null,"links")
   const openalexId = p.openalex_id || (p.id.startsWith("W") && p.id)
@@ -120,21 +193,12 @@ function card(p) {
   else if (p.epmc_ref) links.append(link("Europe PMC ↗","https://europepmc.org/article/" + p.epmc_ref))
   if (p.pmid) links.append(link("PubMed ↗","https://pubmed.ncbi.nlm.nih.gov/" + p.pmid + "/"))
   if (p.s2_id) links.append(link("Semantic Scholar ↗","https://www.semanticscholar.org/paper/" + p.s2_id))
-  if (p.doi) links.append(link("DOI ↗","https://doi.org/" + p.doi))
-  const status = p.pdf
-  if (status === "saved") {
-    if (p.pdf_source) links.append(element("small", p.pdf_source))
-    links.append(link("打开 PDF ↗", "/pdf/" + p.id + ".pdf?id=" + current))
-  } else {
-    const labels = {ready:"可下载 PDF", missing:"暂无 PDF", failed:"下载失败，可重试", lookup:"查找 PDF"}
-    const via = p.pmc_pdf && status === "ready" ? " · PMC" : ""
-    links.append(element("span",labels[status] + via,status))
-  }
+  links.append(pdfAction(p, doiUrl || links.querySelector("a")?.href))
   body.append(links)
   if (p.error) body.append(element("p",p.error,"error"))
   if (p.evidence || p.abstract) {
     const details = element("details")
-    details.append(element("summary","查看摘要与原文依据"))
+    details.append(element("summary",p.evidence ? "查看摘要与原文依据" : "查看摘要"))
     if (p.evidence) details.append(element("blockquote",p.evidence))
     details.append(element("p",p.abstract))
     body.append(details)
@@ -143,8 +207,29 @@ function card(p) {
   return article
 }
 
+function doiSummary() {
+  const {dois, duplicates, invalid} = state.targets
+  const parts = ["DOI 精确检索", "命中 " + state.papers.length + " / " + dois.length + " 篇", "按输入顺序显示"]
+  if (duplicates) parts.push("已合并 " + duplicates + " 个重复 DOI")
+  if (!state.busy) parts.push("OpenAlex " + (state.summary.openalex || 0) + " 次，未调用模型")
+  $("summary").textContent = parts.join("  ·  ")
+  const issues = $("doiIssues")
+  issues.replaceChildren()
+  for (const value of invalid) issues.append(element("p", value + " · DOI 格式无效"))
+  const matches = new Set(state.papers.map(p => p.doi))
+  if (!state.busy) for (const value of dois) {
+    if (matches.has(value)) continue
+    const failed = Object.entries(state.summary.doi_errors || {})
+      .filter(([,errors]) => errors[value]).map(([key]) => sourceNames[key])
+    const reason = failed.length ? failed.join("、") + " 未完成查询，可重试" :
+      state.summary.interrupted ? "查询中断" : "已查询的数据库中未找到精确匹配"
+    issues.append(element("p", value + " · " + reason))
+  }
+  issues.hidden = !issues.childElementCount
+}
+
 function render() {
-  question.placeholder = "描述文献需求，可指定年份、类型和篇数。未指定篇数时默认找 " + state.default_count + " 篇。"
+  question.placeholder = "描述文献需求，默认返回 " + state.default_count + " 篇。也可粘贴 DOI 或 DOI 链接，多个用换行或逗号分隔。"
   document.body.classList.toggle("compact", Boolean(current))
   const locked = state.busy || sending
   $("ask").disabled = question.disabled = $("resume").disabled = locked
@@ -176,10 +261,21 @@ function render() {
       retry.append(all)
     }
   }
+  const exact = state.targets.mode === "doi"
   const interrupted = state.summary.interrupted || (!state.targets.count && !state.summary.openalex && previous)
-  $("results").hidden = !current || (state.busy && !state.papers.length) || Boolean(interrupted && !state.candidates)
+  $("results").hidden = !current || (!exact && ((state.busy && !state.papers.length) || Boolean(interrupted && !state.candidates)))
   if (!current) return
-  const {pool,count} = state.targets
+  $("doiIssues").hidden = true
+  if (exact) doiSummary()
+  else topicSummary(locked)
+  const {count} = state.targets
+  $("count").textContent = interrupted && !state.papers.length ? "检索未完成" :
+    "返回 " + state.papers.length + (count ? " / " + count : "") + " 篇"
+  renderPapers(locked, interrupted, exact)
+}
+
+function topicSummary(locked) {
+  const {pool} = state.targets
   const parts = []
   const usage = state.summary
   if (!locked && Number.isInteger(usage.new)) {
@@ -204,12 +300,13 @@ function render() {
     else if (!usage.source_hits) parts.push("Europe PMC " + usage.chemcrow_hits + " 篇（去重前）")
   }
   $("summary").textContent = parts.join("  ·  ")
-  $("count").textContent = interrupted && !state.papers.length ? "检索未完成" :
-    "返回 " + state.papers.length + (count ? " / " + count : "") + " 篇"
+}
+
+function renderPapers(locked, interrupted, exact) {
   const visible = new Set(state.papers.filter(p => p.pdf !== "missing").map(p => p.id))
   for (const id of selected) if (!visible.has(id)) selected.delete(id)
   $("papers").replaceChildren(...state.papers.map(card))
-  if (!interrupted && !state.papers.length && !state.busy && !state.pending && !state.job.message) {
+  if (!exact && !interrupted && !state.papers.length && !state.busy && !state.pending && !state.job.message) {
     $("papers").append(element("p","本次没有找到摘要证据充分的论文，可以放宽年份或研究条件后再试。","empty"))
   }
   $("resume").hidden = !state.pending || locked
@@ -226,11 +323,16 @@ async function refresh(fill = false) {
     if (current !== id) return
     state = result
     if (fill && id) question.value = state.question
+    if (single && !state.busy) {
+      const paper = state.papers.find(p => p.id === single)
+      single = null
+      return await saveSingle(paper, false)
+    }
     render()
     if (state.busy) timer = setTimeout(() => refresh(), 1400)
   } catch (error) {
     $("notice").textContent = error.message
-    if (state?.busy) timer = setTimeout(() => refresh(), 4000)
+    if (state?.busy || single) timer = setTimeout(() => refresh(), 4000)
     else $("home").disabled = false
   }
 }
@@ -247,6 +349,7 @@ function openQuery(id) {
   question.value = ""
   selected.clear()
   batch = null
+  single = null
   $("archive").replaceChildren()
   $("retryRoutes").hidden = true
   $("results").hidden = true
@@ -255,18 +358,22 @@ function openQuery(id) {
   if (!id) question.focus()
 }
 
-async function submit(action, routes) {
-  if (sending || state?.busy) return
+async function submit(action, routes, paperId) {
+  if (sending || state?.busy || single) return
   sending = true
+  if (paperId) {
+    single = paperId
+    render()
+  }
   $("ask").disabled = true
   $("notice").textContent = "正在提交…"
   try {
     const payload = {action,id:current}
     if (action === "retry") payload.routes = routes
     if (action === "ask") payload.question = question.value.trim()
-    if (action === "download") payload.selected = [...selected]
+    if (action === "download") payload.selected = paperId ? [paperId] : [...selected]
     const result = await request("/action",payload)
-    $("archive").replaceChildren()
+    if (!paperId) $("archive").replaceChildren()
     if (action === "ask") {
       current = result.id
       history.replaceState(null, "", location.pathname + "#" + current)
@@ -274,12 +381,17 @@ async function submit(action, routes) {
       $("results").hidden = true
       window.scrollTo(0,0)
     }
-    if (action === "download") batch = payload.selected
+    if (action === "download" && !paperId) batch = payload.selected
     if (action === "retry") selected.clear()
     sending = false
     await refresh()
   } catch (error) {
     sending = false
+    if (paperId) {
+      single = null
+      render()
+      pdfDialog("下载失败", error.message)
+    }
     $("ask").disabled = false
     $("notice").textContent = error.message
   }

@@ -19,7 +19,7 @@
   <section id="search">
     <h1>想找什么文献？</h1>
     <form>
-      <textarea id="question" aria-label="文献需求" required maxlength="4000" rows="3" placeholder="描述你的研究问题，也可以写明年份、方法或希望找到的论文类型…"></textarea>
+      <textarea id="question" aria-label="文献需求或 DOI" required maxlength="4000" rows="3" placeholder="描述文献需求，或粘贴一个或多个 DOI…"></textarea>
       <div class="controls">
         <span class="hint">Enter 发送 <i></i> Shift + Enter 换行</span>
         <button class="primary" id="ask" type="submit">检索文献 <span aria-hidden="true">↑</span></button>
@@ -36,6 +36,7 @@
   <div id="retryRoutes" hidden aria-label="重试未完成的检索渠道"></div>
   <section id="results" hidden>
     <p id="summary"></p>
+    <div id="doiIssues" hidden></div>
     <div class="toolbar">
       <h2 id="count"></h2>
       <div class="batch">
@@ -49,5 +50,11 @@
     <button id="resume" hidden>继续筛选</button>
   </section>
 </main>
+<dialog id="pdfDialog" aria-labelledby="pdfHeading" aria-describedby="pdfMessage">
+  <h2 id="pdfHeading"></h2>
+  <p id="pdfMessage"></p>
+  <p id="pdfSource"></p>
+  <button type="button" id="pdfClose" class="primary" autofocus>知道了</button>
+</dialog>
 </body>
 </html>

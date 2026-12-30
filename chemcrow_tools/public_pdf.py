@@ -1,7 +1,9 @@
 """Read an external open-access PDF safely, including redirects and publisher landing pages."""
 import ipaddress
+import os
 import re
 import socket
+from contextlib import contextmanager
 from html.parser import HTMLParser
 from urllib.parse import urljoin, urlsplit
 
@@ -46,13 +48,26 @@ def destination(url):
     return host, str(addr), path
 
 
+@contextmanager
+def pdf_pool(host, ip):
+    # CONNECT to the validated public address, retaining the publisher name for TLS.
+    options = dict(server_hostname=host, assert_hostname=host, cert_reqs="CERT_REQUIRED",
+                   timeout=urllib3.Timeout(connect=15, read=60))
+    proxy = os.getenv("PDF_HTTPS_PROXY", "").strip()
+    if proxy:
+        with urllib3.ProxyManager(proxy, **options) as manager:
+            yield manager.connection_from_host(ip, port=443, scheme="https")
+    else:
+        with urllib3.HTTPSConnectionPool(ip, port=443, **options) as pool:
+            yield pool
+
+
 def fetch(url, target, max_mb):
     landing = False
     try:
         for _ in range(6):
             host, ip, path = destination(url)
-            with urllib3.HTTPSConnectionPool(ip, port=443, server_hostname=host, assert_hostname=host,
-                    cert_reqs="CERT_REQUIRED", timeout=urllib3.Timeout(connect=15, read=60)) as pool:
+            with pdf_pool(host, ip) as pool:
                 raw = pool.urlopen("GET", path, redirect=False, retries=False, preload_content=False,
                                    headers={"Host": host, "User-Agent": "LiteratureAssistant/1.0",
                                             "Accept-Encoding": "identity", "Accept": "application/pdf,text/html"})

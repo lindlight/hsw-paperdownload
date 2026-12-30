@@ -1,7 +1,10 @@
 """Offline regression tests. Only use a temporary SQLite database."""
+import csv
+import io
 import json
 import tempfile
 import unittest
+import zipfile
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
@@ -388,10 +391,28 @@ class Workflow(unittest.TestCase):
             handler.send_error.assert_called_once_with(404)
             library.assert_not_called()
 
-    def test_zip_contains_only_selected_pdfs(self):
+    def test_single_pdf_uses_original_doi_and_actual_source(self):
         import app
-        import io
-        import zipfile
+        with self.lib.db:
+            self.lib.ingest(paper(1, doi="10.9999/example:one"), {"route": "semantic"})
+        self.lib.decide("W1", "include")
+        self.lib.limits["pdf_per_run"] = 1
+        def retrieve(p, path):
+            path.write_bytes(b"downloaded")
+            return "ChemCrow · PMC"
+        with patch.object(self.lib, "fetch_file", side_effect=retrieve) as fetch:
+            self.lib.run("download", ["W1"])
+            self.lib.run("download", ["W1"])
+            fetch.assert_called_once()
+        with patch("app.recent_queries", return_value={"a":"test"}), patch("app.Library") as library:
+            library.return_value.__enter__.return_value = self.lib
+            item = app.state("a")["papers"][0]
+        self.assertEqual(item["pdf_filename"], "10.9999_example_one.pdf")
+        self.assertEqual(item["pdf_source"], "ChemCrow · PMC")
+        self.assertEqual(item["sources"][0]["route"], "semantic")
+
+    def test_zip_one_folder_named_pdf_and_manifest(self):
+        import app
         with self.lib.db:
             self.lib.ingest(dict(paper(1), xml="saved"), {})
         self.lib.decide("W1", "include")
@@ -404,5 +425,43 @@ class Workflow(unittest.TestCase):
             library.return_value.__enter__.return_value = self.lib
             app.Handler.archive(handler, self.cfg, ["W1", "W1"])
         with zipfile.ZipFile(handler.wfile) as archive:
-            self.assertEqual(archive.namelist(), ["W1.pdf"])
-            self.assertEqual(archive.read("W1.pdf"), b"local pdf")
+            folder = archive.namelist()[0].split("/")[0]
+            self.assertRegex(folder, r"^Literature_\d{8}_\d{6}$")
+            self.assertEqual(archive.namelist(), [folder + "/10.1_1.pdf", folder + "/文献清单.csv"])
+            self.assertEqual(archive.read(folder + "/10.1_1.pdf"), b"local pdf")
+            manifest = archive.read(folder + "/文献清单.csv")
+            self.assertTrue(manifest.startswith(b"\xef\xbb\xbf"))
+            rows = list(csv.DictReader(io.StringIO(manifest.decode("utf-8-sig"))))
+            self.assertEqual(len(rows), 1)
+            self.assertEqual(rows[0]["DOI"], "10.1/1")
+            self.assertEqual(rows[0]["PDF 文件名"], "10.1_1.pdf")
+            self.assertEqual(rows[0]["实际下载来源"], "OpenAlex")
+        self.assertFalse((self.root / "exports").exists())
+        self.assertEqual(self.lib.file_path("W1").read_bytes(), b"local pdf")
+
+    def test_manifest_handles_collisions_missing_doi_and_failures(self):
+        from batch_export import Batch
+        saved = dict(pdf="saved", pdf_source="ChemCrow · PMC", title='中文, "标题"\n说明',
+                     authors=["A", "B"], sources=[{"route": "semantic"}, {"route": "keyword"}])
+        records = [dict(saved, id="W1", doi="10.1000/A:B"), dict(saved, id="W2", doi="10.1000/a/b"),
+                   dict(saved, id="PMC33", doi=""), dict(saved, id="W4", doi="10.1000/" + "文"*120),
+                   dict(saved, id="W5", doi="10.1000/test", pdf="failed", error="连接超时", title="=1+1")]
+        with patch.object(self.lib, "results", return_value=records):
+            batch = Batch(self.lib, [p["id"] for p in records])
+            with self.assertRaises(ValueError):
+                Batch(self.lib, ["W99"])
+            failed = Batch(self.lib, ["W5"])
+        rows = list(csv.DictReader(io.StringIO(batch.csv.decode("utf-8-sig"))))
+        self.assertEqual(len(rows), 5)
+        self.assertEqual(list(batch.pdfs)[:3], ["10.1000_A_B.pdf", "10.1000_a_b_2.pdf", "PMC33.pdf"])
+        self.assertEqual([r["PDF 文件名"] for r in rows], [*batch.pdfs, ""])
+        self.assertLessEqual(len(rows[3]["PDF 文件名"].encode()), 144)
+        self.assertEqual(rows[3]["DOI"], records[3]["doi"])
+        self.assertEqual(rows[0]["标题"], saved["title"])
+        self.assertEqual(rows[0]["检索来源"], "OpenAlex 语义 + OpenAlex 关键词")
+        self.assertEqual(rows[0]["实际下载来源"], "ChemCrow · PMC")
+        self.assertEqual(rows[-1]["实际下载来源"], "")
+        self.assertEqual(rows[-1]["失败原因"], "连接超时")
+        self.assertEqual(rows[-1]["标题"], "'=1+1")
+        self.assertEqual(failed.pdfs, {})
+        self.assertIn("连接超时", failed.csv.decode("utf-8-sig"))

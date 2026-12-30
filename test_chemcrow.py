@@ -12,7 +12,7 @@ import pymupdf
 import requests
 
 import chemcrow_tools as cc
-from chemcrow_tools import sources, public_pdf, fulltext
+from chemcrow_tools import sources, public_pdf, fulltext, doi_lookup
 from library import Library
 from providers import ApiError
 from settings import config
@@ -48,6 +48,85 @@ class Joint(unittest.TestCase):
                                   openalex_per_day=10, pdf_per_run=4, max_rounds=3)
         self.lib = self.enterContext(Library(self.cfg, self.root, log=lambda _: None))
         self.lib.put(self.lib.plan_key, dict(PLAN, count=3))
+
+    def test_parse_doi_text_links_lists_and_topic(self):
+        parse = doi_lookup.parse
+        self.assertEqual(parse("帮我查找 DOI 为 10.1039/D6SC04912E 的论文")["dois"], ["10.1039/d6sc04912e"])
+        targets = parse("doi:10.1000/ABC;10.1000/A(1),https://doi.org/10.1000%2Fabc?x=2\n"
+                        "（https://dx.doi.org/10.1000/a(1)）。10.1000/a/b、10.1000/xyz的论文")
+        self.assertEqual(targets["dois"], ["10.1000/abc", "10.1000/a(1)", "10.1000/a/b", "10.1000/xyz"])
+        self.assertEqual(targets["duplicates"], 2)
+        self.assertEqual(parse("10.1000/ok，10.1234/")["invalid"], ["10.1234/"])
+        self.assertIsNone(parse("找10篇近五年的钠离子电池文献"))
+        self.assertIsNone(parse("找与 10.1000/abc 相似的文献"))
+
+    @patch.dict(os.environ, SEMANTIC_SCHOLAR_API_KEY="offline")
+    def test_exact_lookup_all_sources_no_model_and_preserve_order(self):
+        self.lib.chem["sources"].append("semantic_scholar")
+        self.lib.research["question"] = "10.1234/s2,10.1234/oa,10.1234/pmc,10.1234/miss,10.1234/OA"
+        oa = response(body={"results":[{"id":"https://openalex.org/W5","title":"Old",
+                       "publication_year":1999,"doi":"https://doi.org/10.1234/OA","has_content":{"pdf":True}},
+                       {"id":"W9","doi":"10.1234/not-requested"}]})
+        pmc = response(body={"resultList":{"result":[row(5, doi="10.1234/oa", abstractText=None),
+                                                   row(6, doi="10.1234/pmc", abstractText=None, pubYear=None)]}})
+        s2 = response(body=[dict(paperId="a"*40, title="No abstract",externalIds={"DOI":"10.1234/s2"}),
+                            dict(paperId="b"*40, title="Old",externalIds={"DOI":"10.1234/oa"}),None,None])
+        with patch("providers.key", return_value="offline"), patch("providers.chat") as chat, \
+             patch.object(sources,"pause"), patch("requests.request",side_effect=[oa,pmc,s2]) as req:
+            self.lib.run("ask")
+            chat.assert_not_called()
+            self.assertEqual(req.call_count,3)
+            self.assertNotIn("has_abstract",str(req.call_args_list[0].kwargs))
+            self.assertIn("doi:https://doi.org/10.1234/s2|",req.call_args_list[0].kwargs["params"]["filter"])
+            self.assertNotIn("HAS_ABSTRACT",req.call_args_list[1].kwargs["params"]["query"])
+            self.assertEqual(req.call_args.kwargs["json"]["ids"][0],"DOI:10.1234/s2")
+        items = self.lib.results()
+        self.assertEqual([p["doi"] for p in items], ["10.1234/s2","10.1234/oa","10.1234/pmc"])
+        self.assertEqual(self.lib.totals(), (3,3,0))
+        self.assertEqual(self.lib.get("targets")["count"], 4)
+        self.assertTrue(all(not p["abstract"] and "score" not in p for p in items))
+        self.assertEqual(len(items[1]["sources"]), 3)
+        self.assertEqual((items[1]["id"],items[1]["pmcid"],items[1]["s2_id"]), ("W5","PMC5","b"*40))
+        with patch.object(cc.LitSearch,"download",side_effect=lambda pmcid,path,mb,**kw:path.write_bytes(b"pdf")):
+            self.lib.run("download", ["W5"])
+        self.assertEqual(self.lib.results()[1]["pdf_source"], "ChemCrow · PMC")
+        self.assertEqual(self.lib.counts["openalex"],1)
+
+    def test_exact_large_list_budget_retry_and_cached_source_merge(self):
+        ids = [f"10.1000/test{i}" for i in range(21)]
+        self.lib.research["question"] = "\n".join(ids)
+        self.lib.limits["openalex_per_run"] = 1
+        with patch("providers.works",return_value=[paper(1,ids[0])]) as oa, \
+             patch.object(doi_lookup,"europe",side_effect=lambda group,**kw:
+                 [dict(paper(i,d),id="PMC"+str(i),available=False) for i,d in enumerate(ids,1) if d in group]):
+            self.lib.run("ask")
+            oa.assert_called_once()
+        self.assertEqual([p["doi"] for p in self.lib.results()],ids)
+        self.assertEqual(self.lib.retryable(),["openalex_doi"])
+        with Library(self.cfg,self.root,log=lambda _:None) as again, \
+             patch("providers.works",return_value=[paper(21,ids[-1])]) as oa, \
+             patch.object(doi_lookup,"europe") as other:
+            again.run("retry",["openalex_doi"])
+            other.assert_not_called()
+            self.assertEqual(oa.call_args.args[0]["filter"],"doi:https://doi.org/"+ids[-1])
+            self.assertFalse(again.retryable())
+            self.assertEqual(again.results()[-1]["openalex_id"],"W21")
+            self.assertEqual(again.counts["model"],0)
+
+    @patch.dict(os.environ, SEMANTIC_SCHOLAR_API_KEY="offline")
+    def test_doi_retry_read_only_post_and_no_wrong_hit(self):
+        self.lib.research["question"]="10.1234/abc"
+        self.lib.chem["sources"]=["semantic_scholar"]
+        with patch("providers.works",return_value=[]), patch.object(sources,"pause"), \
+             patch("providers.time.sleep") as wait, patch("requests.request",side_effect=[
+                 response(429),response(body=[dict(paperId="a"*40,title="Wrong",externalIds={"DOI":"10.1234/x"})])
+             ]) as req:
+            self.lib.run("ask")
+            self.assertEqual(req.call_count,2)
+            wait.assert_called_once_with(2)
+        self.assertEqual(self.lib.results(),[])
+        self.assertEqual(self.lib.totals(),(0,0,0))
+        self.assertEqual(self.lib.retryable(),[])
 
     def test_pmc_retry_keeps_query_and_cursor(self):
         logs = []
@@ -548,6 +627,16 @@ class Joint(unittest.TestCase):
             self.assertEqual(len(lib.results()[0]["sources"]),2)
             self.assertEqual(lib.retryable(),[])
 
+    @patch.dict(os.environ, PDF_HTTPS_PROXY="http://host.docker.internal:7897")
+    def test_pdf_proxy_pins_address_and_keeps_tls_hostname(self):
+        with public_pdf.pdf_pool("example.org", "1.1.1.1") as pool:
+            self.assertEqual((pool.proxy.host, pool.proxy.port), ("host.docker.internal", 7897))
+            self.assertEqual((pool.host, pool.port), ("1.1.1.1", 443))
+            self.assertEqual(pool.conn_kw["server_hostname"], "example.org")
+            self.assertEqual(pool.assert_hostname, "example.org")
+            self.assertEqual(pool.cert_reqs, "CERT_REQUIRED")
+
+    @patch.dict(os.environ, PDF_HTTPS_PROXY="")
     def test_external_redirect_blocks_private_addresses(self):
         raw = MagicMock(status=302, headers={"Location":"https://127.0.0.1/secret"})
         with patch.object(public_pdf.socket,"getaddrinfo",side_effect=[[(0,0,0,0,("1.1.1.1",443))],

@@ -10,7 +10,7 @@ from pathlib import Path
 
 import providers
 import chemcrow_tools as cc
-from chemcrow_tools import LitSearch, sources, fulltext
+from chemcrow_tools import LitSearch, sources, fulltext, doi_lookup
 from providers import ApiError, BudgetError
 from settings import DATA, digest
 
@@ -304,9 +304,45 @@ class Library:
         pages["lit_query"] = search
         return search
 
+    def doi_routes(self):
+        routes = ["openalex_doi"]
+        if self.chem["enabled"]:
+            routes.extend(s for s in self.chem["sources"] if s != "semantic_scholar" or sources.s2_key())
+        return routes
+
+    def retrieve_dois(self, targets, retry_routes):
+        self.put("targets", targets)
+        errors = (self.get("summary") or {}).get("doi_errors", {}) if retry_routes else {}
+        self.counts["doi_errors"] = errors
+        for route in self.doi_routes():
+            if retry_routes and route not in retry_routes:
+                continue
+            pending = list(errors.pop(route, {})) if retry_routes else targets["dois"]
+            done = 0
+            for group in doi_lookup.groups(pending):
+                self.log(f"{doi_lookup.NAMES[route]} 精确查询 DOI · {done + 1}–{done + len(group)} / {len(pending)}")
+                try:
+                    rows = doi_lookup.lookup(self, route, group)
+                except (ApiError, BudgetError) as exc:
+                    # Defer the rest of this channel after exhausted retries; other sources still run.
+                    errors[route] = {d: str(exc) for d in pending[done:]}
+                    break
+                for paper in rows:
+                    with self.db:
+                        self.ingest(paper, {"route": route})
+                        row = self.db.execute("SELECT id,stage FROM records WHERE doi=?", (paper["doi"],)).fetchone()
+                        if row and row["stage"] in ("pending", "review"):
+                            self.decide(row["id"], "include", "DOI 与输入完全匹配，未进行主题评分。")
+                done += len(group)
+        self.failed_routes = set(errors)
+        for route, problems in errors.items():
+            self.warnings.append(f"{doi_lookup.NAMES[route]} 有 {len(problems)} 个 DOI 未完成查询（{next(iter(problems.values()))}）")
+
     def retryable(self):
         """Only permit the query's failed routes. Older runs saved warnings as text."""
         summary = self.get("summary") or {}
+        if (self.get("targets") or {}).get("mode") == "doi":
+            return [s for s in self.doi_routes() if s in summary.get("doi_errors", {})]
         if not summary or not self.get(self.plan_key):
             return []
         enabled = [s for s in ("keyword", "semantic") if self.search[s + "_limit"]]
@@ -699,9 +735,13 @@ class Library:
                 p["pdf"] = "lookup"
             if p["pdf"] == "saved" and not self.file_path(p["id"]).is_file():
                 p["pdf"] = "ready"
+        targets = self.get("targets") or {}
+        if targets.get("mode") == "doi":
+            by_doi = {p["doi"]: p for p in papers}
+            return [by_doi[d] for d in targets["dois"] if d in by_doi]
         papers.sort(key=lambda p: (-p.get("score", -1), -len({s.get("route") for s in p["sources"]}),
                                    -(p.get("year") or 0), p["id"]))
-        count = (self.get("targets") or self.get(self.plan_key) or {}).get("count")
+        count = (targets or self.get(self.plan_key) or {}).get("count")
         return papers[:count or None]
 
     def run(self, action, selected=None):
@@ -713,7 +753,11 @@ class Library:
             self.counts["prior_candidates"] = self.totals()[0]
         try:
             targets = self.get("targets") or {}
-            if action in ("ask", "retry") or (action == "resume" and any(targets.values())):
+            if action == "ask":
+                targets = doi_lookup.parse(self.research["question"]) or targets
+            if action in ("ask", "resume", "retry") and targets.get("mode") == "doi":
+                self.retrieve_dois(targets, retry_routes)
+            elif action in ("ask", "retry") or (action == "resume" and any(targets.values())):
                 self.retrieve(False, conversational=True, retry_routes=retry_routes)
             elif action in ("run", "update", "resume"):
                 if action != "resume":

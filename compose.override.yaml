@@ -1,0 +1,14 @@
+# Local Docker Desktop only. An empty LIBRARY_DOCKER_PROXY disables this override's proxy.
+services:
+  library:
+    environment:
+      HTTP_PROXY: &host_proxy "${LIBRARY_DOCKER_PROXY-http://host.docker.internal:7897}"
+      HTTPS_PROXY: *host_proxy
+      http_proxy: *host_proxy
+      https_proxy: *host_proxy
+      NO_PROXY: &local_hosts "localhost,127.0.0.1,::1,host.docker.internal"
+      no_proxy: *local_hosts
+      PMC_HTTPS_PROXY: *host_proxy
+      PDF_HTTPS_PROXY: *host_proxy
+      # Use the system proxy for every attempt instead of switching to the old 3128 fallback.
+      SEARCH_HTTPS_PROXY: ""
