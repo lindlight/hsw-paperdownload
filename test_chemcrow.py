@@ -1147,6 +1147,152 @@ class Joint(unittest.TestCase):
             self.assertEqual(lib.counts["openalex"],0)
             self.assertEqual(lib.counts["model"],0)
 
+    def test_web_recovery_releases_foreground_and_merges_only_failed_page(self):
+        import app
+        from functools import partial
+
+        self.cfg["chemcrow"]["enabled"] = False
+        self.lib.put(self.lib.plan_key, dict(PLAN, count=2))
+        started, resume = threading.Event(), threading.Event()
+        calls = []
+
+        def lookup(params):
+            calls.append(params)
+            if "search" in params:
+                return [paper(1)]
+            if len(calls) == 2:
+                raise providers.network_error("OpenAlex", requests.ConnectionError("connection reset api_key=secret"))
+            started.set()
+            resume.wait(5)
+            return [paper(1), paper(2)]
+
+        self.enterContext(patch.object(app, "DATA", self.root))
+        self.enterContext(patch.object(app, "Library", partial(Library, root=self.root)))
+        self.enterContext(patch.object(app, "config", return_value=self.cfg))
+        self.enterContext(patch.object(app, "job", {"id":"original", "action":"ask"}))
+        self.enterContext(patch.object(app, "guard", threading.Lock()))
+        self.enterContext(patch("library.TOPIC_BACKOFF", (0, 0, 0)))
+        self.enterContext(patch("providers.works", side_effect=lookup))
+        self.enterContext(patch("providers.chat", side_effect=screen))
+        app.guard.acquire()
+        worker = threading.Thread(target=app.background, args=("ask", self.cfg, None))
+        worker.start()
+        try:
+            self.assertTrue(started.wait(4), app.job)
+            visible = app.state("original")
+            self.assertFalse(visible["busy"])
+            self.assertEqual(visible["recovery"]["routes"], ["semantic"])
+            self.assertEqual(visible["papers"][0]["id"], "W1")
+            self.assertIn("连接被对端中断", visible["summary"]["status"])
+            self.assertNotIn("secret", str(visible))
+        finally:
+            resume.set()
+            worker.join(6)
+        self.assertFalse(worker.is_alive())
+        final = app.state("original")
+        self.assertIsNone(final["recovery"])
+        self.assertEqual(final["retryable"], [])
+        self.assertEqual(final["summary"]["status"], "已完成")
+        self.assertEqual(final["summary"]["recovered_routes"], ["semantic"])
+        self.assertEqual(final["summary"]["new"], 2)
+        self.assertEqual(final["summary"]["openalex"], 3)
+        self.assertEqual(final["summary"]["model"], 2)
+        self.assertEqual(len(final["papers"]), 2)
+        self.assertEqual(len(calls), 3)
+        self.assertEqual(calls[1], calls[2])
+
+    def test_topic_recovery_backoff_stops_and_keeps_manual_retry(self):
+        self.cfg["chemcrow"]["enabled"] = False
+        self.lib.put(self.lib.plan_key, dict(PLAN, count=1))
+        cancel = threading.Event()
+        with patch.object(cancel, "wait", return_value=False) as wait, \
+             patch("providers.works", side_effect=[[paper(1)]] + [providers.TransportError("断连")] * 4) as oa, \
+             patch("providers.chat", side_effect=screen) as llm:
+            self.lib.run("ask", defer_topics=True, defer_pdf=True)
+            self.assertEqual(oa.call_count, 2)
+            self.lib.recover_topics(cancel, MagicMock())
+        self.assertEqual(wait.call_args_list, [call(3), call(8), call(15)])
+        self.assertEqual(oa.call_count, 5)
+        llm.assert_called_once()
+        self.assertEqual(self.lib.retryable(), ["semantic"])
+        self.assertEqual(self.lib.totals(), (1, 1, 0))
+        self.assertIn("已补查 3 次", self.lib.get("summary")["status"])
+
+    def test_topic_recovery_excludes_permanent_errors_and_respects_budget(self):
+        self.cfg["chemcrow"]["enabled"] = False
+        self.cfg["limits"]["openalex_per_run"] = 3
+        cancel = threading.Event()
+        with patch.object(cancel, "wait", return_value=False) as wait, \
+             patch("providers.works", side_effect=[ApiError("HTTP 400"), providers.RateLimited("429", 12),
+                                                   providers.TransportError("断连")]) as oa:
+            self.lib.run("ask", defer_topics=True, defer_pdf=True)
+            self.assertEqual(self.lib.deferred, {"semantic": 12})
+            self.lib.recover_topics(cancel, MagicMock())
+        wait.assert_called_once_with(12)
+        self.assertEqual(oa.call_count, 3)
+        self.assertIn("search.semantic", oa.call_args.args[0])
+        self.assertIn("HTTP 400", self.lib.get("summary")["status"])
+        self.assertIn("预算已用完", self.lib.get("summary")["status"])
+
+    def test_topic_recovery_drops_cancelled_response(self):
+        self.cfg["chemcrow"]["enabled"] = False
+        cancel = threading.Event()
+
+        def superseded(params):
+            cancel.set()
+            self.lib.put("summary", {"status":"新任务"})
+            return [paper(2)]
+
+        with patch("providers.works", side_effect=[[paper(1)], providers.TransportError("断连")]), \
+             patch("providers.chat", side_effect=screen):
+            self.lib.run("ask", defer_topics=True, defer_pdf=True)
+        with patch.object(cancel, "wait", return_value=False), patch("providers.works", side_effect=superseded):
+            self.lib.recover_topics(cancel, MagicMock())
+        self.assertEqual(self.lib.get("summary"), {"status":"新任务"})
+        self.assertEqual(self.lib.totals(), (1, 1, 0))
+
+    def test_download_after_recovery_reranks_top_paper(self):
+        import app
+        from functools import partial
+        self.cfg["chemcrow"]["enabled"] = False
+        self.lib.put(self.lib.plan_key, dict(PLAN, count=1))
+        cancel = threading.Event()
+        with patch.object(cancel, "wait", return_value=False), patch("providers.chat", side_effect=screen), \
+             patch("providers.works", side_effect=[[paper(2)], providers.TransportError("断连"), [paper(1)]]):
+            self.lib.run("ask", defer_topics=True, defer_pdf=True)
+            self.assertEqual(self.lib.check_selection(["W2"]), ["W2"])
+            self.lib.recover_topics(cancel, MagicMock())
+        self.assertEqual([p["id"] for p in self.lib.results()], ["W1"])
+        with patch.object(app, "DATA", self.root), patch.object(app, "Library", partial(Library, root=self.root)), \
+             patch.object(app, "job", {"id":"original", "action":"download"}), patch.object(app, "guard", threading.Lock()), \
+             patch.object(Library, "fetch_file", side_effect=lambda p, path: path.write_bytes(b"test") and "Cached"):
+            app.guard.acquire()
+            app.background("download", self.cfg, ["W2"])
+            self.assertEqual(app.job["downloads"][0]["pdf"], "saved")
+            self.assertEqual(list(app.Batch(self.lib, ["W2"]).pdfs), ["10.1_2.pdf"])
+        with self.assertRaises(ValueError):
+            self.lib.check_selection(["W3"])
+
+    def test_topic_recovery_reuses_literature_query_and_proxy_fallback(self):
+        self.lib.network.proxy = "http://localhost:7897"
+        self.lib.put(self.lib.plan_key, dict(PLAN, count=1))
+        cancel = threading.Event()
+        reply = response(body={"resultList":{"result":[row(7)]}})
+        with patch.object(cancel, "wait", return_value=False), patch("providers.works", return_value=[]) as oa, \
+             patch("chemcrow_tools.scholar2result_llm", return_value="battery") as plan, \
+             patch("providers.chat", side_effect=screen), \
+             patch("requests.request", side_effect=[requests.ConnectionError(), reply]) as request:
+            self.lib.run("ask", defer_topics=True, defer_pdf=True)
+            self.assertEqual(self.lib.deferred, {"europepmc": 0})
+            self.lib.recover_topics(cancel, MagicMock())
+        plan.assert_called_once()
+        self.assertEqual(oa.call_count, 2)
+        first, second = request.call_args_list
+        self.assertEqual(first.kwargs["params"], second.kwargs["params"])
+        self.assertEqual(second.kwargs["proxies"], {"https":"http://localhost:7897"})
+        self.assertEqual(self.lib.get("summary")["source_hits"], {"europepmc":1})
+        self.assertEqual(self.lib.retryable(), [])
+
     def test_openalex_retry_respects_pool_and_does_not_repeat_success(self):
         self.cfg["chemcrow"]["enabled"]=False
         self.lib.put(self.lib.plan_key, dict(PLAN,count=1,candidate_count=1))

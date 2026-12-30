@@ -45,8 +45,12 @@ function savedLink(ids, count) {
   return a
 }
 
+function downloadResult(id) {
+  return state.papers.find(p => p.id === id) || state.job.downloads?.find(p => p.id === id)
+}
+
 function finishBatch() {
-  const papers = state.papers.filter(p => batch.includes(p.id))
+  const papers = batch.map(downloadResult).filter(Boolean)
   batch = null
   if (!papers.length) return
   const saved = papers.filter(p => p.pdf === "saved")
@@ -284,6 +288,13 @@ function doiSummary() {
   issues.hidden = !issues.childElementCount
 }
 
+function recoveryMessage(task) {
+  const names = task.routes.map(route => sourceNames[route]).join("、")
+  const stage = !task.attempt ? "正在准备后台补查" : task.wait ? "等待后台补查" : "正在后台补查"
+  const step = task.attempt ? "（第 " + task.attempt + "/" + task.limit + " 次）" : ""
+  return stage + " " + names + step + "，完成后自动更新结果"
+}
+
 function render() {
   question.placeholder = "描述文献需求，默认返回 " + state.default_count + " 篇。也可粘贴 DOI 或 DOI 链接，多个用换行或逗号分隔。"
   document.body.classList.toggle("compact", Boolean(current))
@@ -299,11 +310,13 @@ function render() {
   }
   const ownJob = state.job.action
   const previous = state.summary.status === "已完成" ? "" : state.summary.status
-  $("notice").textContent = state.busy && !ownJob ? "正在完成另一项任务…" : state.job.message || previous || ""
-  $("notice").classList.toggle("running", state.busy)
+  const recovery = !state.busy && state.recovery
+  $("notice").textContent = state.busy && !ownJob ? "正在完成另一项任务…" :
+    recovery ? recoveryMessage(recovery) : state.job.message || previous || ""
+  $("notice").classList.toggle("running", state.busy || Boolean(recovery))
   const retry = $("retryRoutes")
   const routes = state.retryable || []
-  retry.hidden = locked || !current || !routes.length
+  retry.hidden = locked || !current || !routes.length || Boolean(recovery)
   retry.replaceChildren()
   if (!retry.hidden) {
     retry.append(element("span","重试失败渠道"))
@@ -342,6 +355,9 @@ function topicSummary(locked) {
   const {pool} = state.targets
   const parts = []
   const usage = state.summary
+  if (!locked && usage.recovered_routes?.length) {
+    parts.push("后台已补查 " + usage.recovered_routes.map(route => sourceNames[route]).join("、"))
+  }
   if (!locked && Number.isInteger(usage.new)) {
     const prior = usage.prior_candidates ?? Math.max(0, state.candidates - usage.new)
     parts.push("历史候选 " + prior + " 篇", "本次新增 " + usage.new + " 篇")
@@ -377,10 +393,10 @@ function renderPapers(locked, interrupted, exact) {
     if (details && opened.has(p.id)) details.open = true
     return node
   }))
-  if (!exact && !interrupted && !state.papers.length && !state.busy && !state.pending && !state.job.message) {
+  if (!exact && !interrupted && !state.papers.length && !state.busy && !state.pending && !state.job.message && !state.retryable?.length) {
     $("papers").append(element("p","本次没有找到摘要证据充分的论文，可以放宽年份或研究条件后再试。","empty"))
   }
-  $("resume").hidden = !state.pending || locked
+  $("resume").hidden = !state.pending || locked || Boolean(state.recovery)
   $("resume").textContent = "继续筛选剩余 " + state.pending + " 篇"
   if (batch && !state.busy) finishBatch()
   selection()
@@ -393,7 +409,8 @@ async function refresh(fill = false, polling = false) {
   try {
     const result = await request("/state?id=" + encodeURIComponent(id))
     if (current !== id || requestId !== refreshId) return
-    const backgroundOnly = polling && state?.checking_pdf && result.checking_pdf &&
+    const backgroundOnly = polling && (state?.checking_pdf && result.checking_pdf ||
+      state?.recovery && result.recovery && JSON.stringify(state.recovery) === JSON.stringify(result.recovery)) &&
       !state.busy && !result.busy && !single && !batch && result.id === state.id
     if (backgroundOnly && state.papers.length === result.papers.length &&
         result.papers.every((p,i) => p.id === state.papers[i].id && p.pdf === state.papers[i].pdf)) {
@@ -403,15 +420,15 @@ async function refresh(fill = false, polling = false) {
     state = result
     if (fill && id) question.value = state.question
     if (single && !state.busy) {
-      const paper = state.papers.find(p => p.id === single)
+      const paper = downloadResult(single)
       single = null
       await saveSingle(paper, false)
     } else render()
-    if (state.busy || state.checking_pdf) timer = setTimeout(() => refresh(false, true), state.busy ? 800 : 1500)
+    if (state.busy || state.checking_pdf || state.recovery) timer = setTimeout(() => refresh(false, true), state.busy ? 800 : 1500)
   } catch (error) {
     if (current !== id || requestId !== refreshId) return
     $("notice").textContent = error.message
-    if (state?.busy || state?.checking_pdf || single) timer = setTimeout(() => refresh(), 4000)
+    if (state?.busy || state?.checking_pdf || state?.recovery || single) timer = setTimeout(() => refresh(), 4000)
     else $("home").disabled = false
   }
 }
@@ -475,7 +492,7 @@ async function submit(action, routes, paperId) {
     }
     $("ask").disabled = false
     $("notice").textContent = error.message
-    if (state?.checking_pdf) timer = setTimeout(() => refresh(), 1500)
+    if (state?.checking_pdf || state?.recovery) timer = setTimeout(() => refresh(), 1500)
   }
 }
 

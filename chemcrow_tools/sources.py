@@ -21,9 +21,11 @@ class SearchNetwork:
         self.proxy = os.getenv("SEARCH_HTTPS_PROXY", "").strip()
         self.serial = threading.Event()
         self.lock = threading.Lock()
+        self.defer_retries = False
+        self.proxy_routes = set()
 
     def read(self, name, fetch):
-        via_proxy = False
+        via_proxy = self.defer_retries and name in self.proxy_routes
 
         def attempt():
             nonlocal via_proxy
@@ -36,6 +38,11 @@ class SearchNetwork:
                     self.serial.set()
                     if self.proxy:
                         via_proxy = not via_proxy
+                        if self.defer_retries:
+                            if via_proxy:
+                                self.proxy_routes.add(name)
+                            else:
+                                self.proxy_routes.discard(name)
                     raise
 
         def report(message):
@@ -43,7 +50,7 @@ class SearchNetwork:
                 prefix = "逐路重试 · " if self.serial.is_set() else ""
                 self.log(prefix + message)
 
-        return providers.retry_read(attempt, log=report)
+        return attempt() if self.defer_retries else providers.retry_read(attempt, log=report)
 
 
 def clean(text):

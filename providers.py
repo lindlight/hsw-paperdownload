@@ -189,6 +189,17 @@ def network_error(service, exc):
                                  requests.exceptions.ChunkedEncodingError, requests.exceptions.ContentDecodingError))
     error = TransportError if transient else ApiError
     message = "连接或读取超时" if isinstance(exc, requests.Timeout) else "连接失败"
+    # Match known network symptoms locally. Exception strings may contain API keys.
+    if isinstance(exc, requests.ConnectionError) and not isinstance(exc, requests.Timeout):
+        detail = str(exc).lower()
+        if isinstance(exc, requests.exceptions.ProxyError):
+            message = "代理连接失败"
+        elif any(s in detail for s in ("getaddrinfo", "name resolution", "failed to resolve", "name or service not known")):
+            message = "域名解析失败"
+        elif any(s in detail for s in ("connection reset", "10054", "remote end closed")):
+            message = "连接被对端中断"
+        elif "connection refused" in detail or "10061" in detail:
+            message = "连接被拒绝"
     return error(f"{service} {message} ({type(exc).__name__})")
 
 

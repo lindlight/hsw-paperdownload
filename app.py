@@ -34,6 +34,15 @@ checks_lock = threading.Lock()
 upload_slot = threading.Lock()
 
 
+class FollowUp:
+    def __init__(self, routes):
+        self.cancel = threading.Event()
+        self.recovery = dict(routes=sorted(routes), attempt=0) if routes else None
+
+    def progress(self, routes, attempt, limit, wait):
+        self.recovery = dict(routes=routes, attempt=attempt, limit=limit, wait=wait)
+
+
 @contextmanager
 def exclusive():
     DATA.mkdir(exist_ok=True)
@@ -79,6 +88,7 @@ def visible_summary(summary):
     messages = summary.get("status", "").split("。")
     status = "。".join(m for m in messages if not m.startswith("ChemCrow · arXiv 检索未完成"))
     visible = dict(summary, status=status or "已完成")
+    visible.pop("before_recovery", None)
     if "failed_routes" in summary:
         visible["failed_routes"] = [s for s in summary["failed_routes"] if s != "arxiv"]
     if "source_hits" in summary:
@@ -88,7 +98,9 @@ def visible_summary(summary):
 
 def state(qid, scope=""):
     busy = guard.locked()
-    checking = qid in checks
+    with checks_lock:
+        task = checks.get(qid)
+        recovery = task.recovery if task else None
     recent = recent_queries(scope)
     if qid and qid not in recent and (scope or qid != "original"):
         raise ValueError("检索记录不存在")
@@ -114,18 +126,26 @@ def state(qid, scope=""):
                     history=history, pending=pending, limit=lib.remaining_downloads(len(papers)),
                     targets=lib.get("targets") or {}, summary=visible_summary(lib.get("summary")),
                     retryable=lib.retryable() if qid else [],
-                    candidates=total, included=included, checking_pdf=checking,
+                    candidates=total, included=included, checking_pdf=bool(task and not recovery),
+                    recovery=recovery,
                     busy=busy or guard.locked(), job=job.copy() if qid and job.get("id") == qid else {})
 
 
-def finish_checks(lib, qid, token, original):
+def finish_checks(lib, qid, task):
     """Continue in the request worker, outside the foreground lock."""
+    token = task.cancel
     try:
+        lib.log = lambda _: None
+        lib.network.log = lib.log
+        if task.recovery:
+            lib.recover_topics(token, task.progress)
+            task.recovery = None
+        if token.is_set() or not lib.pdf_candidates():
+            return
+        original = lib.get("summary")
         with check_slot:
             if token.is_set():
                 return
-            lib.log = lambda _: None
-            lib.network.log = lib.log
             lib.check_pdfs(cancel=token)
             if token.is_set():
                 return
@@ -138,7 +158,7 @@ def finish_checks(lib, qid, token, original):
                                (dumps(summary), dumps(original)))
     finally:
         with checks_lock:
-            if checks.get(qid) is token:
+            if checks.get(qid) is task:
                 del checks[qid]
 
 
@@ -151,18 +171,22 @@ def background(action, cfg, selected):
     try:
         with Library(cfg, log=progress) as lib:
             with exclusive():
-                lib.run(action, selected, defer_pdf=True)
-                job["message"] = "。".join(lib.warnings)
+                lib.run(action, selected, defer_pdf=True, defer_topics=True)
+                # Search warnings come from the live summary and can change after recovery.
+                job["message"] = ""
                 if action == "download":
+                    files = lib.downloadable_results()
+                    job["downloads"] = [dict(id=wid, pdf=p["pdf"], error=p.get("error"),
+                                             pdf_filename=pdf_name(p, set()), pdf_source=p.get("pdf_source"))
+                                        for wid in selected if (p := files.get(wid))]
                     job["message"] = "。".join([f"新下载 {lib.counts['saved']} 篇，失败 {lib.counts['failed']} 篇", *lib.warnings])
-            if action in ("ask", "resume", "retry") and lib.pdf_candidates():
-                original = lib.get("summary")
-                token = threading.Event()
+            if action in ("ask", "resume", "retry") and (lib.deferred or lib.pdf_candidates()):
+                task = FollowUp(lib.deferred)
                 with checks_lock:
-                    checks[qid] = token
+                    checks[qid] = task
                 foreground = False
                 guard.release()
-                finish_checks(lib, qid, token, original)
+                finish_checks(lib, qid, task)
     except ERRORS as exc:
         if foreground:
             job["message"] = str(exc)
@@ -217,7 +241,7 @@ def change(data, scope=""):
         if action != "download":
             with checks_lock:
                 if qid in checks:
-                    checks[qid].set()
+                    checks[qid].cancel.set()
         if action != "ask" and qid != "original":
             with closing(sqlite3.connect(DATA / "usage.sqlite", timeout=10)) as db, db:
                 retention.touch(db, qid)
@@ -334,8 +358,8 @@ class Handler(BaseHTTPRequestHandler):
             elif re.fullmatch(r"/pdf/(?:W|PMC|L)[0-9]+\.pdf", path):
                 with Library(cfg) as lib:
                     wid = path[5:-4]
-                    paper = next((p for p in lib.results() if p["id"] == wid and p["pdf"] == "saved"), None)
-                    if not paper:
+                    paper = lib.downloadable_results().get(wid)
+                    if not paper or paper["pdf"] != "saved":
                         return self.send_error(404)
                     inline = pdf_name(paper, set())
                     file = lib.file_path(wid)

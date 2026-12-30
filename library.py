@@ -18,6 +18,8 @@ from chemcrow_tools.titles import title_fields
 from providers import ApiError, BudgetError
 from settings import DATA, digest
 
+TOPIC_BACKOFF = (3, 8, 15)
+
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS records(
  id TEXT PRIMARY KEY, doi TEXT, stage TEXT NOT NULL, paper TEXT, sources TEXT,
@@ -93,6 +95,10 @@ class Library:
         self.network = sources.SearchNetwork(log)
         self.literature = LitSearch(cfg["model"], log=log, network=self.network)
         self.failed_routes = set()
+        self.deferred = {}
+        self.route_warnings = {}
+        self.target_warnings = []
+        self.recovery_cancel = None
         self.new_includes = []
         self.limits = cfg["limits"]
         self.log = log
@@ -178,17 +184,19 @@ class Library:
                 self.usage.execute("INSERT INTO model_usage VALUES(?,1) ON CONFLICT(day) DO UPDATE SET n=n+1", (day,))
         self.counts[service] += 1
 
+    def openalex_available(self):
+        return (self.counts["openalex"] < self.limit("openalex_per_run", float("inf"))
+                and self.used() < self.limit("openalex_per_day", float("inf")))
+
     def openalex_read(self, operation, *args):
         def fetch():
             providers.pacer.check_cooldown("api.openalex.org")
             self.reserve("openalex")
             return operation(*args)
 
-        def allowed():
-            return (self.counts["openalex"] < self.limit("openalex_per_run", float("inf"))
-                    and self.used() < self.limit("openalex_per_day", float("inf")))
-
-        return providers.retry_read(fetch, log=self.log, can_retry=allowed)
+        if self.network.defer_retries:
+            return fetch()
+        return providers.retry_read(fetch, log=self.log, can_retry=self.openalex_available)
 
     def call_model(self, operation, *, keep=0):
         def attempt():
@@ -502,6 +510,65 @@ class Library:
             raise ValueError("请选择上次检索失败且已启用的渠道")
         return set(selected)
 
+    def route_failed(self, route, label, exc):
+        self.failed_routes.add(route)
+        detail = str(exc)
+        if self.network.defer_retries and isinstance(exc, providers.TransientError):
+            if exc.retry_after > 60:
+                detail += f"，服务要求等待 {exc.retry_after} 秒，请稍后重试"
+            elif route in ("keyword", "semantic") and not self.openalex_available():
+                detail += "，本次或今日调用预算已用完"
+            else:
+                self.deferred[route] = exc.retry_after
+        warning = f"{label}检索未完成（{detail}）"
+        self.route_warnings[route] = warning
+        self.warnings.append(warning)
+
+    def recover_topics(self, cancel, progress):
+        """Reuse the original cursors, counters and budgets. Never start a new search."""
+        self.recovery_cancel = cancel
+        original = dumps(self.get("summary"))
+        attempted = set(self.deferred)
+        for attempt, delay in enumerate(TOPIC_BACKOFF, 1):
+            routes = set(self.deferred)
+            if not routes or cancel.is_set():
+                break
+            wait = max(delay, *self.deferred.values())
+            progress(sorted(routes), attempt, len(TOPIC_BACKOFF), wait)
+            if cancel.wait(wait):
+                return
+            progress(sorted(routes), attempt, len(TOPIC_BACKOFF), 0)
+            self.deferred.clear()
+            # Remove only the messages being recomputed, keeping unrelated failures.
+            stale = self.target_warnings + [self.route_warnings[r] for r in routes]
+            self.warnings[:] = [w for w in self.warnings if w not in stale]
+            self.network.defer_retries = True
+            try:
+                self.retrieve(False, conversational=True, retry_routes=routes)
+            except (ApiError, BudgetError, ValueError) as exc:
+                self.warnings.append(f"后台补查已停止（{exc}）")
+                self.deferred.clear()
+            finally:
+                self.network.defer_retries = False
+            if cancel.is_set():
+                return
+            if self.deferred and attempt == len(TOPIC_BACKOFF):
+                self.warnings.append(f"后台已补查 {attempt} 次，可稍后手动重试")
+            elif self.deferred:
+                self.remember_visible()
+            summary = dumps(dict(status="。".join(self.warnings) or "已完成", interrupted=False,
+                                 budget=self.budget, failed_routes=sorted(self.failed_routes),
+                                 new_includes=self.new_includes, recovered_routes=sorted(attempted - self.failed_routes),
+                                 recovery_attempts=attempt, **self.counts))
+            with self.db:
+                updated = self.db.execute("UPDATE state SET value=? WHERE name='summary' AND value=?",
+                                          (summary, original))
+                if not updated.rowcount:
+                    return
+                self.db.execute("INSERT INTO history VALUES(?,?,?)",
+                                (datetime.now().isoformat(timespec="seconds"), "auto_retry", summary))
+            original = summary
+
     def literature_batches(self, active, pages, size, years):
         # Only network reads run in workers. SQLite and progress checkpoints stay on the main thread.
         routes = [s for s in self.chem["sources"] if s in active]
@@ -523,8 +590,7 @@ class Library:
                 try:
                     rows, nxt = futures[s].result()
                 except ApiError as exc:
-                    self.failed_routes.add(s)
-                    self.warnings.append(f"ChemCrow · {sources.NAMES[s]} 检索未完成（{exc}）")
+                    self.route_failed(s, f"ChemCrow · {sources.NAMES[s]} ", exc)
                     active.discard(s)
                     continue
                 self.failed_routes.discard(s)
@@ -565,8 +631,9 @@ class Library:
         years = (start, end) if conversational and (start or bounds.get("year_to")) else None
         if conversational:
             filters.append("has_abstract:true")
-            self.put("targets", {"count": target, "pool": pool})
-            self.screen()
+            if not self.recovery_cancel:
+                self.put("targets", {"count": target, "pool": pool})
+                self.screen()
 
         # Keep page size stable across calls so numbered pages never skip records.
         paging = dict(self.search, keyword_limit=sizes["keyword"], semantic_limit=sizes["semantic"])
@@ -618,8 +685,11 @@ class Library:
                 break
             if conversational and self.counts["model"] >= self.limit("model_per_run", float("inf")):
                 stop = "已达本次模型调用上限"
+                if self.recovery_cancel:
+                    raise BudgetError(stop)
                 break
-            self.counts["rounds"] = number
+            if not self.recovery_cancel:
+                self.counts["rounds"] = number
             batches = []
             calls = {}
             parallel = (conversational and not retry_routes
@@ -646,6 +716,8 @@ class Library:
             if extra and parallel:
                 lit = self.extra_batches(extra, active, pages, pool, target, years, number)
             for route, (params, label, future) in calls.items():
+                if self.recovery_cancel and self.recovery_cancel.is_set():
+                    return
                 size, page = sizes[route], params["page"]
                 try:
                     results = (future.result() if future else
@@ -654,6 +726,8 @@ class Library:
                     if not conversational:
                         self.store_round(batches, since, years, pool, pages, cursor_key)
                         raise
+                    if self.recovery_cancel:
+                        self.warnings.append(str(exc))
                     stop = str(exc)
                     active.difference_update(routes)
                     break
@@ -661,8 +735,7 @@ class Library:
                     if not conversational:
                         self.store_round(batches, since, years, pool, pages, cursor_key)
                         raise
-                    self.failed_routes.add(route)
-                    self.warnings.append(f"{label}检索未完成（{exc}）")
+                    self.route_failed(route, label, exc)
                     active.discard(route)
                     if not parallel and ("HTTP 401" in str(exc) or "HTTP 403" in str(exc)):
                         stop = "请检查 OpenAlex 密钥与权限"
@@ -684,6 +757,8 @@ class Library:
                     active.discard(route)
 
             if extra:
+                if self.recovery_cancel and self.recovery_cancel.is_set():
+                    return
                 if not parallel:
                     lit = self.extra_batches(extra, active, pages, pool, target, years, number)
                 if lit:
@@ -692,6 +767,8 @@ class Library:
                 if stop and active.intersection(extra):
                     self.warnings.append(stop)
                     stop = ""
+            if self.recovery_cancel and self.recovery_cancel.is_set():
+                return
             self.store_round(batches, since, years, pool, pages, cursor_key)
             if conversational:
                 self.screen()
@@ -702,6 +779,7 @@ class Library:
                 stop = "没有更多可用的检索结果"
                 break
 
+        before = len(self.warnings)
         if pool and total < pool:
             self.warnings.append(f"候选不足 {pool} 篇，实际获得 {total} 篇")
         if target and included < target:
@@ -710,7 +788,8 @@ class Library:
             self.warnings.append("本次仅重试失败页" if retry_routes else stop or "已达最大检索轮次")
         elif stop and not target and not pool and stop != "没有更多可用的检索结果":
             self.warnings.append(stop)
-        if not self.warnings:
+        self.target_warnings = self.warnings[before:]
+        if not self.warnings and not (self.recovery_cancel and self.recovery_cancel.is_set()):
             self.put(self.window_key, today())
 
     def extra_batches(self, extra, active, pages, pool, target, years, number):
@@ -745,7 +824,7 @@ class Library:
     def screen(self):
         batch_size = self.search["batch_size"]
         width = 2 if self.limits["model_per_run"] == self.limits.get("model_per_day","auto") == "auto" else 1
-        while True:
+        while not (self.recovery_cancel and self.recovery_cancel.is_set()):
             rows = self.db.execute("SELECT paper FROM records WHERE stage='pending' ORDER BY rowid LIMIT ?",
                                    (batch_size * width,)).fetchall()
             if not rows:
@@ -771,6 +850,8 @@ class Library:
                     # Save the successful batch even if its sibling is rate limited.
                     failure = exc
                     continue
+                if self.recovery_cancel and self.recovery_cancel.is_set():
+                    return
                 for paper in group:
                     matches = [i for i in items if isinstance(i, dict) and i.get("id") == paper["id"]]
                     item = matches[0] if len(matches) == 1 else None
@@ -962,11 +1043,18 @@ class Library:
             self.prepare_scholar_links([paper], None)
         return resolver.download(paper, lambda: self.openalex_file(paper, target))
 
-    def downloadable_results(self):
-        return {p["id"]: p for p in self.results() if p["pdf"] in ("ready", "saved", "failed")}
+    def remember_visible(self):
+        # A download submitted before re-ranking must still resolve after a new top N.
+        previous = set(self.counts.get("before_recovery", []))
+        previous.update(p["id"] for p in self.results())
+        self.counts["before_recovery"] = sorted(previous)
+
+    def downloadable_results(self, *, include_previous=True):
+        return {p["id"]: p for p in self.results(include_previous=include_previous)
+                if p["pdf"] in ("ready", "saved", "failed")}
 
     def download(self, selected=None):
-        records = self.downloadable_results()
+        records = self.downloadable_results(include_previous=selected is not None)
         if selected is None:
             cursor = self.get("download_cursor") or ""
             papers = list(records.values())
@@ -1056,7 +1144,7 @@ class Library:
                           self.limit("openalex_per_run", float("inf")),
                           self.limit("openalex_per_day", float("inf")) - self.used()))
 
-    def results(self):
+    def results(self, *, include_previous=False):
         papers = self.records(included_only=True)
         targets = self.get("targets") or {}
         if targets.get("mode") == "doi":
@@ -1066,7 +1154,8 @@ class Library:
             papers.sort(key=lambda p: (-p.get("score", -1), -len({s.get("route") for s in p["sources"]}),
                                        -(p.get("year") or 0), p["id"]))
             count = (targets or self.get(self.plan_key) or {}).get("count")
-            papers = papers[:count or None]
+            previous = set((self.get("summary") or {}).get("before_recovery", [])) if include_previous else set()
+            papers = [p for i, p in enumerate(papers) if not count or i < count or p["id"] in previous]
         for p in papers:
             # Also format historical titles without rewriting the stored records.
             if not p.get("title_parts") and ("<" in p["title"] or "&" in p["title"]):
@@ -1090,7 +1179,7 @@ class Library:
                 p["pdf"] = "ready"
         return papers
 
-    def run(self, action, selected=None, *, defer_pdf=False):
+    def run(self, action, selected=None, *, defer_pdf=False, defer_topics=False):
         status = "已完成"
         interrupted = False
         retry_routes = self.check_retry(selected) if action == "retry" else None
@@ -1104,7 +1193,11 @@ class Library:
             if action in ("ask", "resume", "retry") and targets.get("mode") == "doi":
                 self.retrieve_dois(targets, retry_routes)
             elif action in ("ask", "retry") or (action == "resume" and any(targets.values())):
-                self.retrieve(False, conversational=True, retry_routes=retry_routes)
+                self.network.defer_retries = defer_topics
+                try:
+                    self.retrieve(False, conversational=True, retry_routes=retry_routes)
+                finally:
+                    self.network.defer_retries = False
             elif action in ("run", "update", "resume"):
                 if action != "resume":
                     self.retrieve(action == "update")
@@ -1127,6 +1220,8 @@ class Library:
             raise
         finally:
             if action in ("ask", "resume", "retry"):
+                if self.deferred and not interrupted:
+                    self.remember_visible()
                 self.put("summary", dict(status=status, interrupted=interrupted, budget=self.budget,
                                          failed_routes=sorted(self.failed_routes), new_includes=self.new_includes,
                                          **self.counts))
