@@ -1,9 +1,11 @@
 import json
+import os
 import re
 import sqlite3
 import time
 import unicodedata
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing
 from datetime import date, datetime, timedelta
 from math import ceil
 from pathlib import Path
@@ -305,19 +307,81 @@ class Library:
         return search
 
     def doi_routes(self):
-        routes = ["openalex_doi"]
+        routes = []
         if self.chem["enabled"]:
             routes.extend(s for s in self.chem["sources"] if s != "semantic_scholar" or sources.s2_key())
-        return routes
+        return routes + ["openalex_doi"]
+
+    def cache_dois(self, dois):
+        """Reuse positive matches only, including papers from other visible queries."""
+        found = {row[0] for row in self.db.execute("SELECT doi FROM records WHERE stage='include'")}
+        remaining = set(dois) - found
+        for name in self.cfg.get("doi_cache_names", []):
+            if not remaining:
+                break
+            folder = self.folder.parent / digest(name.strip())[:16]
+            path = folder / "library.sqlite"
+            if folder == self.folder or not path.is_file():
+                continue
+            marks = ",".join("?" for _ in remaining)
+            try:
+                with closing(sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True, timeout=1)) as db:
+                    rows = db.execute(f"""SELECT doi, paper, sources, pdf FROM records
+                                          WHERE stage <> 'exclude' AND paper IS NOT NULL
+                                          AND doi IN ({marks})""", tuple(remaining)).fetchall()
+            except sqlite3.Error:
+                continue  # An unavailable historical library must not block online lookup.
+            for doi, data, hits, status in rows:
+                paper = json.loads(data)
+                wid = paper["id"]
+                if sources.doi(paper.get("doi")) != doi or not re.fullmatch(r"(?:W|L|PMC)\d+", wid):
+                    continue
+                paper.pop("score", None)
+                origin = paper.pop("pdf_source", None)
+                with self.db:
+                    self.ingest(paper, {"route": "local"})
+                    row = self.db.execute("SELECT id,stage FROM records WHERE doi=?", (doi,)).fetchone()
+                    if not row or row["id"] != wid:
+                        continue
+                    if row["stage"] != "include":
+                        self.decide(wid, "include", "本地缓存的 DOI 与输入完全匹配，未进行主题评分。")
+                    routes = [{"route": "local"}]
+                    for hit in json.loads(hits or "[]"):
+                        route = {"route": hit.get("route")}
+                        if route["route"] and route not in routes:
+                            routes.append(route)
+                    self.db.execute("UPDATE records SET sources=? WHERE id=?", (dumps(routes), wid))
+                    remaining.discard(doi)
+                    # Reuse an existing file without copying its bytes or modifying the old library.
+                    cached = folder / "pdf" / (wid + ".pdf")
+                    if status == "saved" and cached.is_file() and not cached.is_symlink():
+                        try:
+                            os.link(cached, self.file_path(wid))
+                        except OSError:
+                            continue  # Not all bind mounts support hard links.
+                        self.db.execute("""UPDATE records SET pdf='saved',paper=json_set(paper,'$.pdf_source',?)
+                                           WHERE id=?""", (origin, wid))
+        return set(dois) - remaining
 
     def retrieve_dois(self, targets, retry_routes):
         self.put("targets", targets)
         errors = (self.get("summary") or {}).get("doi_errors", {}) if retry_routes else {}
-        self.counts["doi_errors"] = errors
+        self.log("检查本地 DOI 缓存")
+        cached = self.cache_dois(targets["dois"])
+        online = [d for d in targets["dois"] if d not in cached]
+        matched = set(cached)
+        self.counts.update(doi_cache_hits=len(cached), doi_free_hits=0, doi_fallback=0)
         for route in self.doi_routes():
             if retry_routes and route not in retry_routes:
                 continue
-            pending = list(errors.pop(route, {})) if retry_routes else targets["dois"]
+            # Both free sources see the same cache misses so their metadata can merge.
+            pending = online
+            if retry_routes:
+                failed = errors.pop(route, {})
+                pending = [d for d in pending if d in failed]
+            if route == "openalex_doi":
+                pending = [d for d in pending if d not in matched]
+                self.counts["doi_fallback"] = len(pending)
             done = 0
             for group in doi_lookup.groups(pending):
                 self.log(f"{doi_lookup.NAMES[route]} 精确查询 DOI · {done + 1}–{done + len(group)} / {len(pending)}")
@@ -333,7 +397,15 @@ class Library:
                         row = self.db.execute("SELECT id,stage FROM records WHERE doi=?", (paper["doi"],)).fetchone()
                         if row and row["stage"] in ("pending", "review"):
                             self.decide(row["id"], "include", "DOI 与输入完全匹配，未进行主题评分。")
+                        if row and paper["doi"] not in matched:
+                            matched.add(paper["doi"])
+                            if route != "openalex_doi":
+                                self.counts["doi_free_hits"] += 1
                 done += len(group)
+        errors = {r: {d: msg for d, msg in failed.items() if d not in matched}
+                  for r, failed in errors.items()}
+        errors = {r: failed for r, failed in errors.items() if failed}
+        self.counts["doi_errors"] = errors
         self.failed_routes = set(errors)
         for route, problems in errors.items():
             self.warnings.append(f"{doi_lookup.NAMES[route]} 有 {len(problems)} 个 DOI 未完成查询（{next(iter(problems.values()))}）")

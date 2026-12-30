@@ -146,6 +146,11 @@ def change(data, scope=""):
         else:
             raise ValueError("请先选择检索结果")
         cfg = query_config(qid, question)
+        if action in ("ask", "retry", "resume") and doi_lookup.parse(question or ""):
+            # Only history visible to this session can supply cached metadata.
+            cfg["doi_cache_names"] = ["检索 · " + key for key in recent if key != qid]
+            if not scope:
+                cfg["doi_cache_names"].append(config()["research"]["name"])
         if action == "download":
             if data.get("format", "pdf") != "pdf":
                 raise ValueError("仅支持下载 PDF")

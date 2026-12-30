@@ -67,41 +67,41 @@ class Joint(unittest.TestCase):
         oa = response(body={"results":[{"id":"https://openalex.org/W5","title":"Old",
                        "publication_year":1999,"doi":"https://doi.org/10.1234/OA","has_content":{"pdf":True}},
                        {"id":"W9","doi":"10.1234/not-requested"}]})
-        pmc = response(body={"resultList":{"result":[row(5, doi="10.1234/oa", abstractText=None),
-                                                   row(6, doi="10.1234/pmc", abstractText=None, pubYear=None)]}})
+        pmc = response(body={"resultList":{"result":[row(6, doi="10.1234/pmc", abstractText=None, pubYear=None)]}})
         s2 = response(body=[dict(paperId="a"*40, title="No abstract",externalIds={"DOI":"10.1234/s2"}),
-                            dict(paperId="b"*40, title="Old",externalIds={"DOI":"10.1234/oa"}),None,None])
+                            None,dict(paperId="b"*40, title="Old",externalIds={"DOI":"10.1234/pmc"}),None])
         with patch("providers.key", return_value="offline"), patch("providers.chat") as chat, \
-             patch.object(sources,"pause"), patch("requests.request",side_effect=[oa,pmc,s2]) as req:
+             patch.object(sources,"pause"), patch("requests.request",side_effect=[pmc,s2,oa]) as req:
             self.lib.run("ask")
             chat.assert_not_called()
             self.assertEqual(req.call_count,3)
-            self.assertNotIn("has_abstract",str(req.call_args_list[0].kwargs))
-            self.assertIn("doi:https://doi.org/10.1234/s2|",req.call_args_list[0].kwargs["params"]["filter"])
-            self.assertNotIn("HAS_ABSTRACT",req.call_args_list[1].kwargs["params"]["query"])
-            self.assertEqual(req.call_args.kwargs["json"]["ids"][0],"DOI:10.1234/s2")
+            self.assertNotIn("HAS_ABSTRACT",req.call_args_list[0].kwargs["params"]["query"])
+            self.assertEqual(req.call_args_list[1].kwargs["json"]["ids"],
+                             ["DOI:10.1234/s2","DOI:10.1234/oa","DOI:10.1234/pmc","DOI:10.1234/miss"])
+            self.assertEqual(req.call_args.kwargs["params"]["filter"],
+                             "doi:https://doi.org/10.1234/oa|https://doi.org/10.1234/miss")
         items = self.lib.results()
         self.assertEqual([p["doi"] for p in items], ["10.1234/s2","10.1234/oa","10.1234/pmc"])
         self.assertEqual(self.lib.totals(), (3,3,0))
         self.assertEqual(self.lib.get("targets")["count"], 4)
         self.assertTrue(all(not p["abstract"] and "score" not in p for p in items))
-        self.assertEqual(len(items[1]["sources"]), 3)
-        self.assertEqual((items[1]["id"],items[1]["pmcid"],items[1]["s2_id"]), ("W5","PMC5","b"*40))
+        self.assertEqual(len(items[2]["sources"]), 2)
+        self.assertEqual((items[1]["id"],items[2]["pmcid"],items[2]["s2_id"]), ("W5","PMC6","b"*40))
+        self.assertEqual((self.lib.counts["doi_free_hits"],self.lib.counts["doi_fallback"]), (2,2))
         with patch.object(cc.LitSearch,"download",side_effect=lambda pmcid,path,mb,**kw:path.write_bytes(b"pdf")):
-            self.lib.run("download", ["W5"])
-        self.assertEqual(self.lib.results()[1]["pdf_source"], "ChemCrow · PMC")
+            self.lib.run("download", ["PMC6"])
+        self.assertEqual(self.lib.results()[2]["pdf_source"], "ChemCrow · PMC")
         self.assertEqual(self.lib.counts["openalex"],1)
 
-    def test_exact_large_list_budget_retry_and_cached_source_merge(self):
+    def test_exact_large_list_budget_retry_only_unresolved(self):
         ids = [f"10.1000/test{i}" for i in range(21)]
         self.lib.research["question"] = "\n".join(ids)
         self.lib.limits["openalex_per_run"] = 1
-        with patch("providers.works",return_value=[paper(1,ids[0])]) as oa, \
-             patch.object(doi_lookup,"europe",side_effect=lambda group,**kw:
-                 [dict(paper(i,d),id="PMC"+str(i),available=False) for i,d in enumerate(ids,1) if d in group]):
+        with patch("providers.works",return_value=[paper(i,d) for i,d in enumerate(ids[:-1],1)]) as oa, \
+             patch.object(doi_lookup,"europe",return_value=[]):
             self.lib.run("ask")
             oa.assert_called_once()
-        self.assertEqual([p["doi"] for p in self.lib.results()],ids)
+        self.assertEqual([p["doi"] for p in self.lib.results()],ids[:-1])
         self.assertEqual(self.lib.retryable(),["openalex_doi"])
         with Library(self.cfg,self.root,log=lambda _:None) as again, \
              patch("providers.works",return_value=[paper(21,ids[-1])]) as oa, \
@@ -110,8 +110,52 @@ class Joint(unittest.TestCase):
             other.assert_not_called()
             self.assertEqual(oa.call_args.args[0]["filter"],"doi:https://doi.org/"+ids[-1])
             self.assertFalse(again.retryable())
-            self.assertEqual(again.results()[-1]["openalex_id"],"W21")
+            self.assertEqual([p["doi"] for p in again.results()],ids)
+            self.assertEqual(again.counts["doi_cache_hits"],20)
             self.assertEqual(again.counts["model"],0)
+
+    @patch.dict(os.environ, SEMANTIC_SCHOLAR_API_KEY="offline")
+    def test_doi_cache_across_history_then_free_sources_no_openalex(self):
+        old_name = "检索 · cached"
+        cfg = dict(self.cfg, research=dict(self.cfg["research"], name=old_name))
+        with Library(cfg, self.root, log=lambda _:None) as old:
+            old.ingest(paper(1,"10.1234/local"), {"route":"semantic"})
+            old.decide("W1","include",score=98)
+            with patch("providers.download",side_effect=lambda wid,path,mb:path.write_bytes(b"cached")), \
+                 patch.object(fulltext.Resolver,"discover",return_value=None):
+                old.run("download",["W1"])
+        self.cfg["doi_cache_names"] = [old_name]
+        self.lib.chem["sources"].append("semantic_scholar")
+        self.lib.research["question"] = "10.1234/free,https://doi.org/10.1234/LOCAL"
+        with patch.object(doi_lookup,"europe",return_value=[cc.normalize(row(2,doi="10.1234/free",hasPDF="N"))]) as europe, \
+             patch.object(doi_lookup,"scholar",return_value=[]) as scholar, patch("providers.works") as oa:
+            self.lib.run("ask")
+            europe.assert_called_once_with(["10.1234/free"])
+            scholar.assert_called_once_with(["10.1234/free"])
+            oa.assert_not_called()
+        free, local = self.lib.results()
+        self.assertEqual(free["pdf"], "lookup")
+        self.assertEqual(local["pdf"], "saved")
+        self.assertNotIn("score",local)
+        self.assertEqual(self.lib.file_path("W1").read_bytes(),b"cached")
+        self.assertEqual(self.lib.counts["doi_cache_hits"],1)
+        self.assertEqual(self.lib.counts["doi_fallback"],0)
+        with Library(self.cfg,self.root,log=lambda _:None) as again, patch.object(doi_lookup,"lookup") as online:
+            again.run("ask")
+            online.assert_not_called()
+            self.assertEqual(again.counts["doi_cache_hits"],2)
+
+    def test_doi_retry_does_not_send_new_free_hit_to_failed_openalex(self):
+        self.lib.research["question"]="10.1234/retry"
+        with patch.object(doi_lookup,"lookup",side_effect=ApiError("timeout")):
+            self.lib.run("ask")
+        with Library(self.cfg,self.root,log=lambda _:None) as again, \
+             patch.object(doi_lookup,"europe",return_value=[cc.normalize(row(2,doi="10.1234/retry"))]), \
+             patch("providers.works") as oa:
+            again.run("retry",["europepmc","openalex_doi"])
+            oa.assert_not_called()
+            self.assertEqual(again.retryable(),[])
+            self.assertEqual(again.results()[0]["id"],"PMC2")
 
     @patch.dict(os.environ, SEMANTIC_SCHOLAR_API_KEY="offline")
     def test_doi_retry_read_only_post_and_no_wrong_hit(self):

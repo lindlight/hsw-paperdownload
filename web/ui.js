@@ -2,7 +2,7 @@ const $ = id => document.getElementById(id)
 const form = document.querySelector("form")
 const question = $("question")
 const selected = new Set()
-const sourceNames = {keyword:"OpenAlex 关键词", semantic:"OpenAlex 语义", openalex_doi:"OpenAlex DOI", chemcrow:"Europe PMC",
+const sourceNames = {local:"本地缓存", keyword:"OpenAlex 关键词", semantic:"OpenAlex 语义", openalex_doi:"OpenAlex DOI", chemcrow:"Europe PMC",
   europepmc:"Europe PMC", semantic_scholar:"Semantic Scholar"}
 
 function needsOpenAlex(p) {
@@ -211,6 +211,11 @@ function doiSummary() {
   const {dois, duplicates, invalid} = state.targets
   const parts = ["DOI 精确检索", "命中 " + state.papers.length + " / " + dois.length + " 篇", "按输入顺序显示"]
   if (duplicates) parts.push("已合并 " + duplicates + " 个重复 DOI")
+  const usage = state.summary
+  if (!state.busy && Number.isInteger(usage.doi_cache_hits)) {
+    parts.push("本地命中 " + usage.doi_cache_hits + " 篇", "免费库新增 " + usage.doi_free_hits + " 篇",
+      "需 OpenAlex 补查 " + usage.doi_fallback + " 篇")
+  }
   if (!state.busy) parts.push("OpenAlex " + (state.summary.openalex || 0) + " 次，未调用模型")
   $("summary").textContent = parts.join("  ·  ")
   const issues = $("doiIssues")
