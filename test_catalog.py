@@ -2,6 +2,7 @@
 import csv
 import io
 import json
+import os
 import sqlite3
 import tempfile
 import unittest
@@ -290,7 +291,10 @@ class CatalogTests(unittest.TestCase):
         src.write_bytes(self.pdf)
         lib.catalog.store(paper("W1"), src, "legacy", legacy=True)
         path = lib.file_path("W1")
+        # Simulate a filesystem that assigns both writes the same modification time.
+        stamp = path.stat().st_mtime_ns
         path.write_bytes(b"!" * len(self.pdf))
+        os.utime(path, ns=(stamp, stamp))
         self.assertEqual(lib.results()[0]["pdf"], "ready")
         lib.catalog.store(paper("W1"), src, "legacy", legacy=True)
         self.assertEqual(lib.catalog.open_item(1).read_bytes(), self.pdf)

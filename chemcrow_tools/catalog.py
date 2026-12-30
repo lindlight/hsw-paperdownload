@@ -8,6 +8,7 @@ import re
 import sqlite3
 import tempfile
 import threading
+import time
 from contextlib import closing
 from datetime import datetime
 from functools import lru_cache
@@ -76,7 +77,7 @@ def checksum(path):
 
 
 @lru_cache(maxsize=4096)
-def checked_digest(path, mtime_ns, size):
+def checked_digest(path, inode, ctime_ns, mtime_ns, size):
     # Do not hash unchanged PDFs again on every /state poll.
     return checksum(path)
 
@@ -112,8 +113,14 @@ class Catalog:
         path = self.path(row)
         try:
             stat = path.stat()
-            return (path.is_file() and not path.is_symlink() and stat.st_size == row["size"]
-                    and (not verify or checked_digest(path, stat.st_mtime_ns, stat.st_size) == row["sha"]))
+            if not path.is_file() or path.is_symlink() or stat.st_size != row["size"]:
+                return False
+            if not verify:
+                return True
+            # Two quick writes of the same size can share a filesystem timestamp.
+            if time.time_ns() - stat.st_mtime_ns < 1_000_000_000:
+                return checksum(path) == row["sha"]
+            return checked_digest(path, stat.st_ino, stat.st_ctime_ns, stat.st_mtime_ns, stat.st_size) == row["sha"]
         except OSError:
             return False
 
