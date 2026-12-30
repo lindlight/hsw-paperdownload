@@ -32,9 +32,8 @@ CREATE TABLE supplements(
 );
 """,)
 _init = threading.Lock()
-# A reserved owner gives all contributions a single (owner, DOI) uniqueness constraint.
-# Browser owners are hex strings. Never infer sharing from an old file's origin alone.
-UPLOADS = "@uploads"
+# Keep the existing owner key so uploads and server downloads share one unique ref.
+SHARED = "@uploads"
 VISIBLE = "(owner=:owner OR (owner=:uploads AND shared=1))"
 WID = re.compile(r"(?:W|PMC|L)[0-9]+")
 FIELDS = "id title title_parts doi abstract authors journal year date pmid pmcid epmc_ref s2_id openalex_id preprint"
@@ -128,7 +127,10 @@ class Catalog:
         ref = reference(paper)
         if not WID.fullmatch(paper["id"]) or not source.is_file() or source.is_symlink() or not source.stat().st_size:
             raise ValueError("文件缺失或无效")
-        row = self.db.execute("SELECT * FROM documents WHERE owner=? AND ref=?", (self.owner, ref)).fetchone()
+        # Public browser sessions have non-empty owners. Importing older files must
+        # preserve their original visibility; never publish a private archive on upgrade.
+        owner = SHARED if self.owner and not legacy else self.owner
+        row = self.db.execute("SELECT * FROM documents WHERE owner=? AND ref=?", (owner, ref)).fetchone()
         if row and self.intact(row, verify=True):
             return False
         if legacy:
@@ -157,20 +159,19 @@ class Catalog:
             info.update(doi=sources.doi(paper.get("doi")), available=bool(paper.get("available")))
             info.setdefault("abstract", "")
             info.setdefault("authors", [])
-            shared = bool(info["doi"] and ((self.owner == UPLOADS and origin == "手动上传")
-                                         or (self.owner and origin == "ChemCrow · PMC")))
+            shared = owner == SHARED or bool(info["doi"] and owner and origin == "ChemCrow · PMC")
             inserted = self.db.execute("""INSERT INTO documents(owner,ref,paper,origin,sha,size,shared)
                                VALUES(?,?,?,?,?,?,?) ON CONFLICT(owner,ref) DO UPDATE SET
                                paper=excluded.paper, origin=excluded.origin, sha=excluded.sha,
                                size=excluded.size, shared=excluded.shared
                                WHERE documents.sha=?""",
-                            (self.owner, ref, json.dumps(info, ensure_ascii=False), origin or "未记录",
+                            (owner, ref, json.dumps(info, ensure_ascii=False), origin or "未记录",
                              sha, size, shared, row["sha"] if row else None))
             return bool(inserted.rowcount)
 
     def claim_public(self, row):
-        # Shared uploads are already visible to every reader. Only copy a PMC citation.
-        if row["shared"] and row["owner"] not in (self.owner, UPLOADS):
+        # Shared files are already visible to every reader. Only copy a legacy PMC citation.
+        if row["shared"] and row["owner"] not in (self.owner, SHARED):
             with self.db:
                 self.db.execute("""INSERT OR IGNORE INTO documents(owner,ref,paper,origin,sha,size,shared)
                                    VALUES(?,?,?,?,?,?,0)""",
@@ -183,7 +184,7 @@ class Catalog:
                    AND (instr(lower(json_extract(paper,'$.doi')),:doi)
                         OR instr(lower(json_extract(paper,'$.title')),:title))"""
         term = term.strip()
-        args = dict(owner=self.owner, uploads=UPLOADS, doi=sources.doi(term) or term.lower(),
+        args = dict(owner=self.owner, uploads=SHARED, doi=sources.doi(term) or term.lower(),
                     title=term.lower(), offset=offset)
         total = self.db.execute("SELECT count(*) FROM documents WHERE " + where, args).fetchone()[0]
         items = []
@@ -196,7 +197,7 @@ class Catalog:
 
     def visible_item(self, key):
         return self.db.execute("SELECT * FROM documents WHERE id=:key AND " + VISIBLE,
-                               dict(owner=self.owner, uploads=UPLOADS, key=key)).fetchone()
+                               dict(owner=self.owner, uploads=SHARED, key=key)).fetchone()
 
     def filename(self, key):
         row = self.visible_item(key)

@@ -39,24 +39,6 @@ def today():
     return date.today().isoformat()
 
 
-def reusable_search(summary):
-    """A web search is reusable only after every retrieval channel has finished."""
-    if not isinstance(summary, dict) or not summary:
-        return False
-    if summary.get("interrupted") or summary.get("failed_routes") or summary.get("doi_errors"):
-        return False
-    # Older histories stored channel failures only as text. PDF checks are independent.
-    status = summary.get("status", "")
-    return isinstance(status, str) and not any(marker in status for marker in (
-        "检索未完成", "未完成查询", "后台补查已停止"))
-
-
-def reusable_history(db, *, web=True):
-    row = db.execute("SELECT value FROM state WHERE name='summary'").fetchone()
-    # The original command-line library can contain records without a web summary.
-    return reusable_search(json.loads(row[0])) if row else not web
-
-
 def chinese_count(value):
     if value.isdecimal():
         return int(value)
@@ -164,8 +146,12 @@ class Library:
         row = self.db.execute("SELECT value FROM state WHERE name=?", (name,)).fetchone()
         return json.loads(row[0]) if row else None
 
-    def put(self, name, value):
+    def put(self, name, value, *, cancel=None):
         with self.db:
+            if cancel is not None:
+                self.db.execute("BEGIN IMMEDIATE")
+                if cancel.is_set():
+                    return
             self.db.execute("INSERT OR REPLACE INTO state VALUES(?,?)", (name, dumps(value)))
 
     def used(self):
@@ -269,7 +255,7 @@ class Library:
             text = text[:boundary if boundary > 0 else limit].rstrip()
         if generated or text != plan["semantic"]:
             plan["semantic"] = text
-            self.put(self.plan_key, plan)
+            self.put(self.plan_key, plan, cancel=self.recovery_cancel)
         return plan
 
     def ingest(self, paper, source, *, merge_only=False):
@@ -335,6 +321,11 @@ class Library:
         # Alternate sources for small pools and keep duplicate download options even at the cap.
         total = self.totals()[0]
         with self.db:
+            if self.recovery_cancel:
+                # Serialize with history deletion before checking for late responses.
+                self.db.execute("BEGIN IMMEDIATE")
+                if self.recovery_cancel.is_set():
+                    return total
             for i in range(max((len(rows) for rows, _ in batches), default=0)):
                 for rows, source in batches:
                     if i >= len(rows):
@@ -376,8 +367,8 @@ class Library:
             routes.extend(s for s in self.chem["sources"] if s != "semantic_scholar" or sources.s2_key())
         return routes + ["openalex_doi"]
 
-    def cache_dois(self, dois):
-        """Reuse positive matches only, including papers from other visible queries."""
+    def catalog_dois(self, dois):
+        """Look up verified PDFs and keep prior matches only within this task."""
         found = {row[0] for row in self.db.execute("SELECT doi FROM records WHERE stage='include'")}
         remaining = set(dois) - found
         for doi in sorted(remaining):
@@ -392,52 +383,13 @@ class Library:
                 if row and row["stage"] in ("pending", "review"):
                     self.decide(row["id"], "include", "文献库 DOI 精确匹配，已收录全文。")
                     remaining.discard(doi)
-        for name in self.cfg.get("doi_cache_names", []):
-            if not remaining:
-                break
-            folder = self.folder.parent / digest(name.strip())[:16]
-            path = folder / "library.sqlite"
-            if folder == self.folder or not path.is_file():
-                continue
-            marks = ",".join("?" for _ in remaining)
-            try:
-                with closing(sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True, timeout=1)) as db:
-                    db.execute("BEGIN")
-                    if not reusable_history(db, web=name.startswith("检索 · ")):
-                        continue
-                    rows = db.execute(f"""SELECT doi, paper, sources FROM records
-                                          WHERE stage <> 'exclude' AND paper IS NOT NULL
-                                          AND doi IN ({marks})""", tuple(remaining)).fetchall()
-            except (sqlite3.Error, json.JSONDecodeError):
-                continue  # An unavailable historical library must not block online lookup.
-            for doi, data, hits in rows:
-                paper = json.loads(data)
-                wid = paper["id"]
-                if sources.doi(paper.get("doi")) != doi or not re.fullmatch(r"(?:W|L|PMC)\d+", wid):
-                    continue
-                paper.pop("score", None)
-                paper.pop("pdf_source", None)
-                with self.db:
-                    self.ingest(paper, {"route": "local"})
-                    row = self.db.execute("SELECT id,stage FROM records WHERE doi=?", (doi,)).fetchone()
-                    if not row or row["id"] != wid:
-                        continue
-                    if row["stage"] != "include":
-                        self.decide(wid, "include", "历史题录的 DOI 与输入完全匹配，未进行主题评分。")
-                    routes = [{"route": "local"}]
-                    for hit in json.loads(hits or "[]"):
-                        route = {"route": hit.get("route")}
-                        if route["route"] and route not in routes:
-                            routes.append(route)
-                    self.db.execute("UPDATE records SET sources=? WHERE id=?", (dumps(routes), wid))
-                    remaining.discard(doi)
         return set(dois) - remaining
 
     def retrieve_dois(self, targets, retry_routes):
         self.put("targets", targets)
         errors = (self.get("summary") or {}).get("doi_errors", {}) if retry_routes else {}
-        self.log("正在查询文献库和历史题录")
-        cached = self.cache_dois(targets["dois"])
+        self.log("正在按 DOI 查询文献库")
+        cached = self.catalog_dois(targets["dois"])
         online = [d for d in targets["dois"] if d not in cached]
         matched = set(cached)
         self.counts.update(doi_cache_hits=len(cached), doi_free_hits=0, doi_fallback=0)
@@ -813,7 +765,7 @@ class Library:
             self.warnings.append(stop)
         self.target_warnings = self.warnings[before:]
         if not self.warnings and not (self.recovery_cancel and self.recovery_cancel.is_set()):
-            self.put(self.window_key, today())
+            self.put(self.window_key, today(), cancel=self.recovery_cancel)
 
     def extra_batches(self, extra, active, pages, pool, target, years, number):
         self.log(f"第 {number} 轮 · 联合检索 " + "、".join(sources.NAMES[s] for s in sorted(extra)))
@@ -1135,6 +1087,10 @@ class Library:
                 try:
                     paper = json.loads(self.db.execute("SELECT paper FROM records WHERE id=?", (wid,)).fetchone()[0])
                     self.catalog.store(paper, paths[wid], origin)
+                    stored = self.catalog.find(reference(paper), verify=True)
+                    if not stored:
+                        raise ValueError("入库文件校验失败")
+                    origin = stored["origin"]
                 except (ValueError, OSError, sqlite3.Error) as exc:
                     error = "文献入库失败 · " + type(exc).__name__
                     origin = None

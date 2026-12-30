@@ -84,8 +84,8 @@ def legacy_safe(root, folder, owner, db):
     return True
 
 
-def maintain(root, cfg, public, *, apply=False, now=None):
-    """Sweep only registered queries of this deployment. Each removal is one SQLite transaction."""
+def maintain(root, cfg, public, *, apply=False, now=None, delete_id=None):
+    """Sweep expired queries or remove exactly one registered query in a transaction."""
     now = int(time.time()) if now is None else now
     day = date.fromtimestamp(now).isoformat()
     profile = "public" if public else "local"
@@ -101,8 +101,14 @@ def maintain(root, cfg, public, *, apply=False, now=None):
         tables = {r[0] for r in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
         if "queries" not in tables:
             return stats
-        ages = dict(db.execute("SELECT id,touched FROM query_activity")) if "query_activity" in tables else {}
-        ids = [r[0] for r in db.execute("SELECT id FROM queries WHERE length(id)=?", (56 if public else 24,))]
+        length = 56 if public else 24
+        if delete_id is not None:
+            ages = {}
+            ids = [r[0] for r in db.execute("SELECT id FROM queries WHERE id=? AND length(id)=?",
+                                            (delete_id, length))]
+        else:
+            ages = dict(db.execute("SELECT id,touched FROM query_activity")) if "query_activity" in tables else {}
+            ids = [r[0] for r in db.execute("SELECT id FROM queries WHERE length(id)=?", (length,))]
         for qid in ids:
             if not re.fullmatch("[a-f0-9]+", qid):
                 continue
@@ -113,7 +119,8 @@ def maintain(root, cfg, public, *, apply=False, now=None):
                 stats["skipped"] += 1
                 continue
             # Legacy rows have no reliable last-use date. Grant a full interval on upgrade.
-            expired = bool(policy["history_days"] and now - ages.get(qid, now) >= policy["history_days"] * 86400)
+            expired = delete_id is not None or bool(
+                policy["history_days"] and now - ages.get(qid, now) >= policy["history_days"] * 86400)
             attached = False
             try:
                 if path.is_file():
@@ -127,6 +134,8 @@ def maintain(root, cfg, public, *, apply=False, now=None):
                         db.execute("BEGIN IMMEDIATE")
                     if expired:
                         if attached and not legacy_safe(root, folder, qid[:-24], db):
+                            if delete_id is not None:
+                                raise ValueError("无法确认旧版 PDF 已安全入库，已保留此记录。请先核对文献库。")
                             stats["skipped"] += 1
                             continue
                         if apply:
@@ -134,7 +143,8 @@ def maintain(root, cfg, public, *, apply=False, now=None):
                                 for table in ("records", "state", "history"):
                                     db.execute("DELETE FROM task." + table)
                             db.execute("DELETE FROM queries WHERE id=?", (qid,))
-                            db.execute("DELETE FROM query_activity WHERE id=?", (qid,))
+                            if "query_activity" in tables:
+                                db.execute("DELETE FROM query_activity WHERE id=?", (qid,))
                         stats["expired"] += 1
                     else:
                         if apply and qid not in ages:
@@ -142,6 +152,8 @@ def maintain(root, cfg, public, *, apply=False, now=None):
                         if attached:
                             stats["links"] += sweep_links(db, policy["link_days"], day, apply=apply, schema="task")
             except (OSError, sqlite3.Error, ValueError, KeyError, TypeError):
+                if delete_id is not None:
+                    raise
                 stats["skipped"] += 1
             finally:
                 if attached:

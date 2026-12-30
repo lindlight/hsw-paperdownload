@@ -50,8 +50,19 @@ a:hover {text-decoration:underline}
 .clock {border:1.6px solid;border-radius:50%;width:16px;height:16px;position:relative}
 .clock::after {content:"";position:absolute;top:2px;left:6px;width:4px;height:5px;border-left:1.5px solid;border-bottom:1.5px solid;transform:skewY(22deg)}
 #recent {position:absolute;right:0;top:45px;background:white;width:min(350px,88vw);padding:6px;border:1px solid var(--line);border-radius:14px;box-shadow:0 12px 32px #12372c16;max-height:60vh;overflow:auto}
-#recent button {display:block;text-align:left;font-size:14px;padding:11px;width:100%;overflow:hidden;white-space:nowrap;text-overflow:ellipsis;border-radius:9px}
-#recent button:hover {background:#eff6f3}
+.historyRow {display:flex;align-items:center;border-radius:9px}
+.historyRow:hover,.historyRow:focus-within {background:#eff6f3}
+.historyOpen {flex:1;min-width:0;text-align:left;font-size:14px;padding:11px;overflow:hidden;white-space:nowrap;text-overflow:ellipsis;border-radius:9px}
+.historyDelete {flex:none;font-size:13px;color:#a33d32;padding:9px 11px;border-radius:8px}
+.historyDelete:hover:not(:disabled) {background:#fbe8e5;color:#922d23}
+#recent p {padding:10px 12px;font-size:14px;color:var(--muted)}
+#deleteQuestion {max-height:20vh;overflow:auto;background:#f3f7f6;border-radius:9px;padding:10px 12px;white-space:pre-wrap}
+#deleteHint {font-size:14px;color:var(--muted)}
+#deleteError {color:#a33d32;font-size:14px}
+.deleteActions {display:flex;justify-content:flex-end;gap:10px;margin-top:22px}
+.deleteActions button {border-radius:9px;padding:8px 16px;border:1px solid var(--line)}
+#confirmDelete {background:#ad392e;color:white;border-color:transparent}
+#confirmDelete:hover:not(:disabled) {background:#932f26}
 main {width:min(810px,92vw);margin:0 auto;padding:clamp(60px,18vh,270px) 0 90px}
 h1 {text-align:center;font-size:clamp(30px,4vw,40px);font-weight:650;letter-spacing:1px;margin-bottom:28px}
 form {border:1px solid #c7dbd4;border-radius:23px;background:white;padding:22px 22px 17px;box-shadow:0 10px 32px #13382b0a,0 2px 5px #13382b05}
@@ -111,9 +122,9 @@ h3 sup,h3 sub {font-size:.72em;line-height:0}
 .pdfAction small {color:var(--muted)}
 .pdfButton {border:1px solid #bad9d2;border-radius:9px;padding:6px 13px;background:#f2faf7;color:var(--accent);font-weight:600;white-space:nowrap}
 .pdfButton:hover:not(:disabled) {background:#e3f4ef;border-color:var(--accent);text-decoration:none}
-#pdfDialog {width:min(410px,92vw);border:0;border-radius:18px;padding:24px;color:inherit;box-shadow:0 18px 60px #12372c30}
-#pdfDialog::backdrop {background:#0b292757}
-#pdfDialog p {margin-top:10px;overflow-wrap:anywhere}
+#pdfDialog,#deleteDialog {width:min(410px,92vw);border:0;border-radius:18px;padding:24px;color:inherit;box-shadow:0 18px 60px #12372c30}
+#pdfDialog::backdrop,#deleteDialog::backdrop {background:#0b292757}
+#pdfDialog p,#deleteDialog p {margin-top:10px;overflow-wrap:anywhere}
 #pdfDialog .primary {margin:22px 0 0 auto}
 #pdfSource {color:var(--accent);font-weight:600}
 #pdfMessage {color:var(--muted)}

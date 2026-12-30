@@ -119,8 +119,9 @@ async function saveSingle(p, cached) {
     if (!file.size) throw Error("PDF 文件为空，请重试")
     saveBlob(file, p.pdf_filename)
     const origin = p.pdf_source || "未记录"
+    const destination = state.shared_downloads ? "共享文献库" : "文献库"
     pdfDialog("PDF 已发送至浏览器", p.pdf_filename,
-      cached ? "来自文献库 · 原下载来源为 " + origin : "已收入文献库 · 下载来源为 " + origin)
+      cached ? "来自文献库 · 原下载来源为 " + origin : "已收入" + destination + " · 下载来源为 " + origin)
   } catch (error) {
     pdfDialog("下载失败", error.message)
   } finally {
@@ -185,6 +186,7 @@ function selection() {
   $("selectText").textContent = capped ? "选满本批" : "全选可下载"
   const saved = selected.size - used
   const details = []
+  if (state.shared_downloads && needs.length) details.push("新下载的 PDF 将先存入共享文献库，本站所有人可下载")
   if (selected.size) details.push("ZIP 内含按 DOI 命名的 PDF 和 CSV 清单")
   if (used) details.push("尝试获取 " + used + " 份 PDF")
   if (saved) details.push("从文献库读取 " + saved + " 份")
@@ -303,25 +305,32 @@ function render() {
   $("exportCsv").disabled = locked || exporting
   $("home").disabled = $("history").disabled = locked
   $("recent").replaceChildren()
+  if (!state.history.length) $("recent").append(element("p", "暂无检索记录"))
   const seen = new Map()
   for (const row of state.history) {
     const newer = seen.get(row.question) || 0
     seen.set(row.question, newer + 1)
     const prefix = newer === 0 ? "" : newer === 1 ? "上一次 · " : "前 " + newer + " 次 · "
-    const item = element("button", prefix + row.question)
-    item.title = prefix + row.question
+    const line = element("div", null, "historyRow")
+    const label = prefix + row.question
+    const item = element("button", label, "historyOpen")
+    item.title = label
     item.onclick = () => openQuery(row.id)
-    $("recent").append(item)
+    line.append(item)
+    if (row.id !== "original") {
+      const remove = element("button", "删除", "historyDelete")
+      remove.setAttribute("aria-label", "删除检索记录 " + label)
+      remove.disabled = locked
+      remove.onclick = () => confirmHistoryDelete(row.id, label)
+      line.append(remove)
+    }
+    $("recent").append(line)
   }
   const ownJob = state.job.action
   const previous = state.summary.status === "已完成" ? "" : state.summary.status
   const recovery = !state.busy && state.recovery
   $("notice").textContent = state.busy && !ownJob ? "正在完成另一项任务…" :
     recovery ? recoveryMessage(recovery) : state.job.message || previous || ""
-  if (!locked && !recovery && state.restart_on_ask) {
-    const hint = "本次检索不完整，已保留历史记录。再次点击「检索文献」将从头检索所有渠道。"
-    $("notice").textContent = [$("notice").textContent, hint].filter(Boolean).join("。")
-  }
   $("notice").classList.toggle("running", state.busy || Boolean(recovery))
   const retry = $("retryRoutes")
   const routes = state.retryable || []
@@ -369,12 +378,11 @@ function topicSummary(locked) {
   }
   if (!locked && Number.isInteger(usage.new)) {
     const prior = usage.prior_candidates ?? Math.max(0, state.candidates - usage.new)
-    parts.push("历史候选 " + prior + " 篇", "本次新增 " + usage.new + " 篇")
-    if (state.papers.length && (usage.new_includes || usage.include === 0)) {
+    if (prior) parts.push("原有候选 " + prior + " 篇", "本次新增 " + usage.new + " 篇")
+    if (prior && state.papers.length && (usage.new_includes || usage.include === 0)) {
       const fresh = new Set(usage.new_includes || [])
       const added = state.papers.filter(p => fresh.has(p.id)).length
-      parts.push(added ? "返回中本次新入选 " + added + " 篇，历史 " + (state.papers.length - added) + " 篇"
-                       : "返回的 " + state.papers.length + " 篇均来自历史记录")
+      parts.push("返回结果中本次新入选 " + added + " 篇")
     }
   }
   const consumed = key => usage.budget?.[key] ? usage[key] + "/" + usage.budget[key] : usage[key]
@@ -445,6 +453,50 @@ async function refresh(fill = false, polling = false) {
 function historyMenu(open) {
   $("recent").hidden = !open
   $("history").setAttribute("aria-expanded", String(open))
+}
+
+function confirmHistoryDelete(id, label) {
+  const dialog = $("deleteDialog")
+  const confirm = $("confirmDelete")
+  const cancel = $("cancelDelete")
+  const error = $("deleteError")
+  historyMenu(false)
+  $("deleteQuestion").textContent = label
+  error.hidden = true
+  cancel.onclick = () => dialog.close()
+  dialog.oncancel = event => { if (confirm.disabled) event.preventDefault() }
+  dialog.onclose = () => {
+    confirm.onclick = null
+    $("deleteQuestion").textContent = ""
+    $("history").focus()
+  }
+  confirm.onclick = async () => {
+    confirm.disabled = cancel.disabled = true
+    confirm.textContent = "正在删除…"
+    error.hidden = true
+    clearTimeout(timer)
+    refreshId++
+    try {
+      await request("/action", {action:"delete", id})
+      dialog.close()
+      if (id === current) {
+        $("papers").replaceChildren()
+        $("notice").textContent = ""
+        openQuery("")
+      } else {
+        await refresh()
+        historyMenu(true)
+      }
+    } catch (err) {
+      error.textContent = err.message
+      error.hidden = false
+      await refresh()
+    } finally {
+      confirm.disabled = cancel.disabled = false
+      confirm.textContent = "确认删除"
+    }
+  }
+  dialog.showModal()
 }
 
 function openQuery(id) {

@@ -17,10 +17,10 @@ from pathlib import Path
 from urllib.parse import parse_qs, quote, unquote, urlsplit
 
 from batch_export import Batch, pdf_name, search_csv
-from chemcrow_tools import doi_lookup, retention
-from chemcrow_tools.catalog import UPLOADS, Catalog, history_files, import_files, manifest_files, upload_paper
+from chemcrow_tools import retention
+from chemcrow_tools.catalog import SHARED, Catalog, history_files, import_files, manifest_files, upload_paper
 from providers import validate_pdf
-from library import Library, dumps, reusable_history, reusable_search
+from library import Library, dumps
 from providers import ApiError, BudgetError
 from settings import DATA, ROOT, config, digest
 
@@ -81,31 +81,6 @@ def query_config(qid, question):
     return cfg
 
 
-def search_id(scope, question, recent):
-    """Keep failed attempts addressable, but never reopen them for a new search."""
-    exact = doi_lookup.parse(question)
-    identity = [scope, question] if scope else question
-    topic_id = scope + digest(identity)[:24]
-    default = scope + digest(["doi", scope, question])[:24] if exact else topic_id
-    # Rows are newest first. Pre-DOI versions used the topic ID even for DOI input.
-    previous = next((key for key, text in recent.items()
-                     if text == question and not (exact and key == topic_id)), None)
-    if previous is None:
-        return default
-    with checks_lock:
-        task = checks.get(previous)
-        if task:
-            task.cancel.set()
-    path = DATA / digest("检索 · " + previous)[:16] / "library.sqlite"
-    try:
-        with closing(sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True, timeout=1)) as db:
-            if reusable_history(db):
-                return previous
-    except (sqlite3.Error, json.JSONDecodeError):
-        pass  # Unavailable history cannot safely seed another run.
-    return scope + secrets.token_hex(12)
-
-
 def visible_summary(summary):
     """Hide retired network warnings in the UI without modifying the stored run."""
     if not summary:
@@ -151,7 +126,7 @@ def state(qid, scope=""):
                     batch_limit=lib.limit("pdf_per_run", len(papers)),
                     history=history, pending=pending, limit=lib.remaining_downloads(len(papers)),
                     targets=lib.get("targets") or {}, summary=visible_summary(summary),
-                    restart_on_ask=bool(qid and qid != "original" and summary and not reusable_search(summary)),
+                    shared_downloads=bool(scope),
                     retryable=lib.retryable() if qid else [],
                     candidates=total, included=included, checking_pdf=bool(task and not recovery),
                     recovery=recovery,
@@ -225,6 +200,25 @@ def background(action, cfg, selected):
             guard.release()
 
 
+def delete_history(qid, scope, recent):
+    if (not isinstance(qid, str) or not re.fullmatch("[a-f0-9]{24}", qid[len(scope):])
+            or not qid.startswith(scope) or qid not in recent):
+        raise ValueError("检索记录不存在")
+    with exclusive():
+        with checks_lock:
+            task = checks.get(qid)
+            if task:
+                task.cancel.set()
+        try:
+            stats = retention.maintain(DATA, config(), bool(scope), apply=True, delete_id=qid)
+        except (OSError, sqlite3.Error, json.JSONDecodeError, KeyError, TypeError):
+            raise ValueError("无法清除检索缓存，请稍后重试") from None
+        if stats["expired"] != 1:
+            raise ValueError("未能安全清除检索缓存，已保留此记录")
+        if job.get("id") == qid:
+            job.clear()
+
+
 def change(data, scope=""):
     if not guard.acquire(blocking=False):
         raise ValueError("请等待当前任务结束")
@@ -234,24 +228,23 @@ def change(data, scope=""):
         action = data.get("action")
         qid = data.get("id")
         selected = data.get("selected")
+        if action == "delete":
+            delete_history(qid, scope, recent)
+            return qid
         if action == "ask":
             question = data["question"].strip()
             if not 1 <= len(question) <= 4000:
                 raise ValueError("请输入 1 至 4000 字的文献需求")
-            qid = search_id(scope, question, recent)
+            # New submissions never reopen a history database, even for identical text.
+            qid = scope + secrets.token_hex(12)
             with closing(sqlite3.connect(DATA / "usage.sqlite", timeout=10)) as db, db:
-                db.execute("INSERT OR REPLACE INTO queries VALUES(?,?)", (qid, question))
+                db.execute("INSERT INTO queries VALUES(?,?)", (qid, question))
                 retention.touch(db, qid)
         elif action in ("download", "resume", "retry") and (qid in recent or (not scope and qid == "original")):
             question = recent.get(qid)
         else:
             raise ValueError("请先选择检索结果")
         cfg = query_config(qid, question)
-        if action in ("ask", "retry", "resume") and doi_lookup.parse(question or ""):
-            # Only history visible to this session can supply cached metadata.
-            cfg["doi_cache_names"] = ["检索 · " + key for key in recent if key != qid]
-            if not scope:
-                cfg["doi_cache_names"].append(config()["research"]["name"])
         if action == "download":
             if data.get("format", "pdf") != "pdf":
                 raise ValueError("仅支持下载 PDF")
@@ -263,8 +256,9 @@ def change(data, scope=""):
                 lib.check_retry(selected)
         if action != "download":
             with checks_lock:
-                if qid in checks:
-                    checks[qid].cancel.set()
+                for key, task in checks.items():
+                    if key == qid or (action == "ask" and recent.get(key) == question):
+                        task.cancel.set()
         if action != "ask" and qid != "original":
             with closing(sqlite3.connect(DATA / "usage.sqlite", timeout=10)) as db, db:
                 retention.touch(db, qid)
@@ -415,7 +409,7 @@ class Handler(BaseHTTPRequestHandler):
         if not upload_slot.acquire(blocking=False):
             return self.respond({"error": "正在处理其他上传，请稍后重试"}, 429)
         try:
-            with closing(Catalog(DATA, UPLOADS)) as catalog, tempfile.TemporaryDirectory(dir=catalog.base) as tmp:
+            with closing(Catalog(DATA, SHARED)) as catalog, tempfile.TemporaryDirectory(dir=catalog.base) as tmp:
                 existing = catalog.db.execute("SELECT * FROM documents WHERE owner=? AND ref=?",
                                               (catalog.owner, paper["doi"])).fetchone()
                 if existing and catalog.intact(existing, verify=True):
