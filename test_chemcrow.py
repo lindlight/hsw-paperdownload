@@ -1147,6 +1147,98 @@ class Joint(unittest.TestCase):
             self.assertEqual(lib.counts["openalex"],0)
             self.assertEqual(lib.counts["model"],0)
 
+    def web_search(self, scope=""):
+        """Run the actual web actions synchronously against the temporary history."""
+        import app
+        from copy import deepcopy
+        from functools import partial
+
+        self.enterContext(patch.object(app, "DATA", self.root))
+        self.enterContext(patch.object(app, "Library", partial(Library, root=self.root)))
+        self.enterContext(patch.object(app, "config", side_effect=lambda: deepcopy(self.cfg)))
+        self.enterContext(patch.object(app, "job", {}))
+        self.enterContext(patch.object(app, "checks", {}))
+        self.enterContext(patch.object(app, "guard", threading.Lock()))
+
+        def submit(**data):
+            with patch("app.threading.Thread") as worker:
+                qid = app.change(data, scope)
+            app.background(*worker.call_args.kwargs["args"])
+            return app.state(qid, scope)
+
+        return submit
+
+    def test_new_search_ignores_entire_partial_run_even_when_target_met(self):
+        import app
+        scope = "a" * 32
+        submit = self.web_search(scope)
+        def chat(model, prompt, data):
+            return dict(PLAN, count=1) if prompt == providers.PLAN else screen(model, prompt, data)
+
+        with patch("providers.chat", side_effect=chat) as llm, \
+             patch("providers.works", side_effect=[[paper(1)], ApiError("offline"), [paper(8)], []]) as oa, \
+             patch("chemcrow_tools.scholar2result_llm", return_value="electroplating") as terms, \
+             patch("chemcrow_tools.paper_search", return_value=([], "next")) as europe:
+            first = submit(action="ask", question="电镀")
+            self.assertTrue(first["restart_on_ask"])
+            self.assertEqual(first["retryable"], ["semantic"])
+            second = submit(action="ask", question="电镀", id=first["id"])
+            self.assertNotEqual(first["id"], second["id"])
+            self.assertEqual(second["id"][:-24], scope)
+            self.assertEqual(second["summary"]["prior_candidates"], 0)
+            self.assertEqual([p["id"] for p in second["papers"]], ["W8"])
+            self.assertEqual(second["retryable"], [])
+            self.assertFalse(second["restart_on_ask"])
+            self.assertEqual(app.state(first["id"], scope)["papers"][0]["id"], "W1")
+            self.assertEqual(list(app.recent_queries(scope)), [second["id"], first["id"]])
+            self.assertFalse(app.recent_queries("b" * 32))
+            third = submit(action="ask", question="电镀")
+            self.assertEqual(third["id"], second["id"])
+            self.assertEqual(third["summary"]["prior_candidates"], 1)
+        self.assertEqual([c.args[0]["page"] for c in oa.call_args_list], [1, 1, 1, 1])
+        self.assertEqual([c.args[2] for c in europe.call_args_list], ["*", "*"])
+        self.assertEqual(terms.call_count, 2)
+        self.assertEqual([c.args[1] for c in llm.call_args_list], [providers.PLAN, providers.SCREEN] * 2)
+
+    def test_failed_doi_channel_excludes_even_successful_hits_from_other_queries(self):
+        submit = self.web_search()
+        doi = "10.1000/partial"
+        with patch.object(doi_lookup, "europe", side_effect=[ApiError("offline"), [], []]) as europe, \
+             patch("providers.works", side_effect=[[paper(1, doi)], [paper(2, doi)], []]):
+            first = submit(action="ask", question=doi)
+            self.assertTrue(first["restart_on_ask"])
+            self.assertEqual(first["papers"][0]["id"], "W1")
+            second = submit(action="ask", question=doi)
+            self.assertNotEqual(first["id"], second["id"])
+            self.assertEqual(second["summary"]["doi_cache_hits"], 0)
+            self.assertEqual(second["papers"][0]["id"], "W2")
+            third = submit(action="ask", question=doi + ",10.1000/extra")
+            self.assertEqual(third["summary"]["doi_cache_hits"], 1)
+            self.assertEqual(third["papers"][0]["id"], "W2")
+            self.assertEqual(europe.call_args.args[0], ["10.1000/extra"])
+
+    def test_retry_repairs_existing_history_without_replaying_successes(self):
+        self.cfg["chemcrow"]["enabled"] = False
+        submit = self.web_search()
+        with patch("providers.works", side_effect=[[paper(1)], ApiError("offline"), []]) as oa, \
+             patch("providers.chat", side_effect=[dict(PLAN, count=1), screen(None, None, {"papers":[paper(1)]})]):
+            first = submit(action="ask", question="电镀")
+            repaired = submit(action="retry", id=first["id"], routes=["semantic"])
+            self.assertEqual(first["id"], repaired["id"])
+            self.assertFalse(repaired["restart_on_ask"])
+            self.assertEqual(submit(action="ask", question="电镀")["id"], first["id"])
+            self.assertEqual(oa.call_count, 3)
+            self.assertIn("search.semantic", oa.call_args.args[0])
+
+    def test_legacy_search_failure_and_pdf_warning_are_distinct(self):
+        from library import reusable_search
+        self.assertFalse(reusable_search({"status":"已完成", "failed_routes":["semantic"]}))
+        self.assertFalse(reusable_search({"status":"语义检索未完成（连接失败）"}))
+        self.assertFalse(reusable_search({"interrupted":True}))
+        self.assertFalse(reusable_search({"status":"后台补查已停止（摘要精筛失败）"}))
+        self.assertFalse(reusable_search({"doi_errors":{"europepmc":{"10.1000/a":"offline"}}}))
+        self.assertTrue(reusable_search({"status":"OpenAlex 全文状态补查未完成（连接失败），已保留检索结果"}))
+
     def test_web_recovery_releases_foreground_and_merges_only_failed_page(self):
         import app
         from functools import partial

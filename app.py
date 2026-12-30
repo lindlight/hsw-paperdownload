@@ -20,7 +20,7 @@ from batch_export import Batch, pdf_name, search_csv
 from chemcrow_tools import doi_lookup, retention
 from chemcrow_tools.catalog import UPLOADS, Catalog, history_files, import_files, manifest_files, upload_paper
 from providers import validate_pdf
-from library import Library, dumps
+from library import Library, dumps, reusable_history, reusable_search
 from providers import ApiError, BudgetError
 from settings import DATA, ROOT, config, digest
 
@@ -81,6 +81,31 @@ def query_config(qid, question):
     return cfg
 
 
+def search_id(scope, question, recent):
+    """Keep failed attempts addressable, but never reopen them for a new search."""
+    exact = doi_lookup.parse(question)
+    identity = [scope, question] if scope else question
+    topic_id = scope + digest(identity)[:24]
+    default = scope + digest(["doi", scope, question])[:24] if exact else topic_id
+    # Rows are newest first. Pre-DOI versions used the topic ID even for DOI input.
+    previous = next((key for key, text in recent.items()
+                     if text == question and not (exact and key == topic_id)), None)
+    if previous is None:
+        return default
+    with checks_lock:
+        task = checks.get(previous)
+        if task:
+            task.cancel.set()
+    path = DATA / digest("检索 · " + previous)[:16] / "library.sqlite"
+    try:
+        with closing(sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True, timeout=1)) as db:
+            if reusable_history(db):
+                return previous
+    except (sqlite3.Error, json.JSONDecodeError):
+        pass  # Unavailable history cannot safely seed another run.
+    return scope + secrets.token_hex(12)
+
+
 def visible_summary(summary):
     """Hide retired network warnings in the UI without modifying the stored run."""
     if not summary:
@@ -120,11 +145,13 @@ def state(qid, scope=""):
         history = [dict(id=k, question=v) for k, v in list(recent.items())[:30]]
         if not scope:
             history.append(dict(id="original", question=config()["research"]["question"]))
+        summary = lib.get("summary")
         return dict(id=qid, question=cfg["research"]["question"] if qid else "", papers=papers,
                     default_count=cfg["search"]["default_count"],
                     batch_limit=lib.limit("pdf_per_run", len(papers)),
                     history=history, pending=pending, limit=lib.remaining_downloads(len(papers)),
-                    targets=lib.get("targets") or {}, summary=visible_summary(lib.get("summary")),
+                    targets=lib.get("targets") or {}, summary=visible_summary(summary),
+                    restart_on_ask=bool(qid and qid != "original" and summary and not reusable_search(summary)),
                     retryable=lib.retryable() if qid else [],
                     candidates=total, included=included, checking_pdf=bool(task and not recovery),
                     recovery=recovery,
@@ -211,11 +238,7 @@ def change(data, scope=""):
             question = data["question"].strip()
             if not 1 <= len(question) <= 4000:
                 raise ValueError("请输入 1 至 4000 字的文献需求")
-            identity = [scope, question] if scope else question
-            # Keep old topic runs for the same text separate from identifier results.
-            if doi_lookup.parse(question):
-                identity = ["doi", scope, question]
-            qid = scope + digest(identity)[:24]
+            qid = search_id(scope, question, recent)
             with closing(sqlite3.connect(DATA / "usage.sqlite", timeout=10)) as db, db:
                 db.execute("INSERT OR REPLACE INTO queries VALUES(?,?)", (qid, question))
                 retention.touch(db, qid)

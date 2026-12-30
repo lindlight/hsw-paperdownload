@@ -39,6 +39,24 @@ def today():
     return date.today().isoformat()
 
 
+def reusable_search(summary):
+    """A web search is reusable only after every retrieval channel has finished."""
+    if not isinstance(summary, dict) or not summary:
+        return False
+    if summary.get("interrupted") or summary.get("failed_routes") or summary.get("doi_errors"):
+        return False
+    # Older histories stored channel failures only as text. PDF checks are independent.
+    status = summary.get("status", "")
+    return isinstance(status, str) and not any(marker in status for marker in (
+        "检索未完成", "未完成查询", "后台补查已停止"))
+
+
+def reusable_history(db, *, web=True):
+    row = db.execute("SELECT value FROM state WHERE name='summary'").fetchone()
+    # The original command-line library can contain records without a web summary.
+    return reusable_search(json.loads(row[0])) if row else not web
+
+
 def chinese_count(value):
     if value.isdecimal():
         return int(value)
@@ -384,10 +402,13 @@ class Library:
             marks = ",".join("?" for _ in remaining)
             try:
                 with closing(sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True, timeout=1)) as db:
+                    db.execute("BEGIN")
+                    if not reusable_history(db, web=name.startswith("检索 · ")):
+                        continue
                     rows = db.execute(f"""SELECT doi, paper, sources FROM records
                                           WHERE stage <> 'exclude' AND paper IS NOT NULL
                                           AND doi IN ({marks})""", tuple(remaining)).fetchall()
-            except sqlite3.Error:
+            except (sqlite3.Error, json.JSONDecodeError):
                 continue  # An unavailable historical library must not block online lookup.
             for doi, data, hits in rows:
                 paper = json.loads(data)
@@ -478,11 +499,14 @@ class Library:
             self.db.executemany("""UPDATE records SET paper=json_set(paper,'$.s2_checked_day',?)
                                     WHERE doi=? AND stage='include'""",
                                 [(today(), d) for d in self.scholar_checked])
+        # A fallback match resolves the DOI, but does not make a failed source successful.
+        self.failed_routes = {r for r, failed in errors.items() if failed}
         errors = {r: {d: msg for d, msg in failed.items() if d not in matched}
                   for r, failed in errors.items()}
         errors = {r: failed for r, failed in errors.items() if failed}
         self.counts["doi_errors"] = errors
-        self.failed_routes = set(errors)
+        for route in sorted(self.failed_routes - errors.keys()):
+            self.warnings.append(f"{doi_lookup.NAMES[route]} 查询失败，相关 DOI 已由其他渠道命中")
         for route, problems in errors.items():
             self.warnings.append(f"{doi_lookup.NAMES[route]} 有 {len(problems)} 个 DOI 未完成查询（{next(iter(problems.values()))}）")
 
@@ -726,8 +750,7 @@ class Library:
                     if not conversational:
                         self.store_round(batches, since, years, pool, pages, cursor_key)
                         raise
-                    if self.recovery_cancel:
-                        self.warnings.append(str(exc))
+                    self.route_failed(route, label, exc)
                     stop = str(exc)
                     active.difference_update(routes)
                     break

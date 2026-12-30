@@ -303,8 +303,13 @@ function render() {
   $("exportCsv").disabled = locked || exporting
   $("home").disabled = $("history").disabled = locked
   $("recent").replaceChildren()
+  const seen = new Map()
   for (const row of state.history) {
-    const item = element("button",row.question)
+    const newer = seen.get(row.question) || 0
+    seen.set(row.question, newer + 1)
+    const prefix = newer === 0 ? "" : newer === 1 ? "上一次 · " : "前 " + newer + " 次 · "
+    const item = element("button", prefix + row.question)
+    item.title = prefix + row.question
     item.onclick = () => openQuery(row.id)
     $("recent").append(item)
   }
@@ -313,6 +318,10 @@ function render() {
   const recovery = !state.busy && state.recovery
   $("notice").textContent = state.busy && !ownJob ? "正在完成另一项任务…" :
     recovery ? recoveryMessage(recovery) : state.job.message || previous || ""
+  if (!locked && !recovery && state.restart_on_ask) {
+    const hint = "本次检索不完整，已保留历史记录。再次点击「检索文献」将从头检索所有渠道。"
+    $("notice").textContent = [$("notice").textContent, hint].filter(Boolean).join("。")
+  }
   $("notice").classList.toggle("running", state.busy || Boolean(recovery))
   const retry = $("retryRoutes")
   const routes = state.retryable || []
