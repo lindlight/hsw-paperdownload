@@ -518,9 +518,14 @@ async function showShelf(offset) {
     for (const item of items) {
       const block = element("section")
       const url = "/library/" + item.key
-      block.append(element("strong", item.title), element("p",
-        [item.title !== item.doi && item.doi, item.year, item.origin, item.added.slice(0,10) + " 入库"].filter(Boolean).join(" · ")))
-      block.append(item.available ? link("打开 PDF ↗", url) : element("span", "文件缺失，请重新下载"))
+      block.append(element("strong", item.title))
+      if (item.doi && item.title !== item.doi) block.append(element("p", item.doi))
+      if (item.available) {
+        const save = element("a", "下载 PDF")
+        save.href = url
+        save.download = ""
+        block.append(link("打开 PDF ↗", url), save)
+      } else block.append(element("span", "文件缺失，请重新上传"))
       item.attachments.forEach((name,i) => {
         const a = link("附件 " + (i+1) + " · " + name.split(".").pop().toUpperCase(), url + "?attachment=" + encodeURIComponent(name))
         a.title = name
@@ -533,9 +538,135 @@ async function showShelf(offset) {
     if (seq === shelfRequest) $("shelfStatus").textContent = error.message
   }
 }
+let uploads = [], uploading = false
+
+function updateQueue() {
+  const pending = uploads.filter(row => !row.done)
+  const saved = uploads.filter(row => row.saved).length
+  const duplicates = uploads.length - pending.length - saved
+  const counts = ["共 " + uploads.length + " 篇", "新增 " + saved + " 篇"]
+  if (duplicates) counts.push("已存在 " + duplicates + " 篇")
+  if (pending.length) counts.push("待上传 " + pending.length + " 篇")
+  $("uploadStatus").textContent = counts.join(" · ")
+  $("uploadPanel").hidden = !uploads.length
+  $("shelfList").hidden = Boolean(uploads.length)
+  $("chooseText").textContent = "继续添加 PDF"
+  $("choosePdf").disabled = uploading
+  $("leaveUpload").disabled = uploading
+  $("leaveUpload").textContent = pending.length ? "取消并返回" : "返回文献库"
+  $("submitUpload").hidden = !pending.length
+  $("submitUpload").disabled = uploading
+  $("submitUpload").textContent = uploading ? "正在上传…" : "上传 " + pending.length + " 篇"
+}
+
+function leaveUpload() {
+  if (uploading) return
+  uploads = []
+  $("uploadQueue").replaceChildren()
+  $("uploadPanel").hidden = true
+  $("shelfList").hidden = false
+  $("chooseText").textContent = "上传 PDF（可多选）"
+  $("shelfQuery").value = ""
+  showShelf(0)
+  $("shelfQuery").focus()
+}
+
+function addUpload(file) {
+  const block = element("section")
+  const head = element("div", null, "shelfRow")
+  const remove = element("button", "移除")
+  head.append(element("strong", file.name), remove)
+  block.append(head)
+  const progress = element("progress")
+  progress.hidden = true
+  const message = element("p")
+  block.append(progress, message)
+  const row = {file, remove, progress, message}
+  remove.onclick = () => {
+    if (uploading) return
+    uploads = uploads.filter(item => item !== row)
+    block.remove()
+    if (uploads.length) updateQueue()
+    else leaveUpload()
+  }
+  uploads.push(row)
+  $("uploadQueue").append(block)
+}
+
+async function sendPdf(row) {
+  const headers = {
+    "Content-Type": "application/pdf",
+    "X-Paper-Name": encodeURIComponent(row.file.name)
+  }
+  row.message.textContent = "正在核对 DOI 和可用空间…"
+  const check = await fetch("/library/prepare", {
+    method:"POST", headers:{...headers,"X-Paper-Size":String(row.file.size)}
+  })
+  if (check.status === 409) return 409
+  if (!check.ok) throw Error((await check.json()).error || "无法上传，请重试")
+  return new Promise((resolve, reject) => {
+    const xhr = new XMLHttpRequest()
+    xhr.open("POST", "/library/upload")
+    xhr.responseType = "json"
+    for (const [key, value] of Object.entries(headers)) xhr.setRequestHeader(key, value)
+    row.progress.hidden = false
+    row.progress.value = 0
+    row.message.textContent = "正在上传…"
+    xhr.upload.onprogress = e => {
+      if (!e.lengthComputable) return
+      row.progress.value = e.loaded / e.total
+      row.message.textContent = e.loaded === e.total ? "正在校验 PDF…" :
+        "已上传 " + Math.floor(row.progress.value * 100) + "%"
+    }
+    xhr.onload = () => {
+      if (xhr.status === 201 || xhr.status === 409) resolve(xhr.status)
+      else reject(Error(xhr.response?.error || "上传失败（HTTP " + xhr.status + "），请重试"))
+    }
+    xhr.onerror = xhr.onabort = () => reject(Error("连接中断，请重试"))
+    xhr.send(row.file)
+  })
+}
+
+$("choosePdf").onclick = () => $("pdfFiles").click()
+$("pdfFiles").onchange = () => {
+  for (const file of $("pdfFiles").files) addUpload(file)
+  $("pdfFiles").value = ""
+  if (uploads.length) updateQueue()
+}
+$("leaveUpload").onclick = leaveUpload
+$("submitUpload").onclick = async () => {
+  if (uploading) return
+  uploading = true
+  const queue = uploads.filter(row => !row.done)
+  for (const row of queue) row.remove.disabled = true
+  updateQueue()
+  for (const row of queue) {
+    row.message.className = ""
+    try {
+      const status = await sendPdf(row)
+      row.done = true
+      row.saved = status === 201
+      row.message.textContent = row.saved ? "已入库" : "该 DOI 已入库，已跳过"
+      row.file = null
+      row.remove.hidden = true
+    } catch (error) {
+      row.message.className = "error"
+      row.message.textContent = error.message
+    } finally {
+      row.progress.hidden = true
+      updateQueue()
+    }
+  }
+  uploading = false
+  for (const row of uploads) if (!row.done) row.remove.disabled = false
+  updateQueue()
+  if (current && !sending && !state?.busy && queue.some(row => row.saved)) refresh()
+}
+
 $("library").onclick = () => {
   historyMenu(false)
   $("shelf").showModal()
+  if (uploads.length) return
   $("shelfQuery").focus()
   showShelf(0)
 }

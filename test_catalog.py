@@ -7,7 +7,10 @@ import tempfile
 import unittest
 import zipfile
 from contextlib import closing
+from email.message import Message
 from pathlib import Path
+from types import SimpleNamespace
+from urllib.parse import quote
 from unittest.mock import MagicMock, patch
 
 import pymupdf
@@ -75,7 +78,87 @@ class CatalogTests(unittest.TestCase):
         self.assertNotIn("score", hit)
         self.assertTrue(hit["in_library"])
         self.assertEqual(exact.file_path(hit["id"]), later.file_path("PMC12"))
-        self.assertEqual(exact.catalog.page("sMiTh", 0)["total"], 1)
+        self.assertEqual(exact.catalog.page("sMiTh", 0)["total"], 0)
+        self.assertEqual(exact.catalog.page("pLaTin", 0)["total"], 1)
+        self.assertEqual(exact.catalog.page("https://doi.org/10.1234/ABC", 0)["total"], 1)
+
+    def upload(self, body, filename="10.1234_abc.pdf", owner="a"*32,
+               length=None, origin="http://example.test", free=50*1024**3, preview=False):
+        handler = object.__new__(app.Handler)
+        handler.path = "/library/prepare" if preview else "/library/upload"
+        handler.server = SimpleNamespace(public_host="example.test")
+        handler.scope = lambda: owner
+        handler.headers = Message()
+        for key, value in {"Host": "example.test", "Origin": origin, "Content-Type": "application/pdf",
+                           "Content-Length": str(len(body) if length is None else length),
+                           "X-Paper-Name": quote(filename)}.items():
+            handler.headers[key] = value
+        if preview:
+            handler.headers["X-Paper-Size"] = handler.headers["Content-Length"]
+            handler.headers.replace_header("Content-Length", "0")
+        handler.rfile = io.BytesIO(body)
+        handler.respond = lambda data, code=200: (code, data)
+        handler.send_error = lambda code: (code, {})
+        with patch("app.DATA", self.root), patch("app.shutil.disk_usage",
+                return_value=SimpleNamespace(total=100*1024**3, free=free)):
+            return handler.do_POST()
+
+    def test_upload_normalized_doi_private_duplicate_and_reuse(self):
+        code, result = self.upload(self.pdf, "10.1234_ABC.PDF")
+        self.assertEqual((code, result["doi"]), (201, DOI))
+        self.assertEqual(self.upload(self.pdf)[0], 409)
+        lib = self.lib("uploaded", "a"*32)
+        item, = lib.catalog.page("ABC", 0)["items"]
+        self.assertEqual(set(item), {"key", "doi", "title", "available", "attachments"})
+        self.assertEqual(item["title"], DOI)
+        self.assertEqual(lib.catalog.filename(item["key"]), "10.1234_abc.pdf")
+        self.assertEqual(lib.catalog.open_item(item["key"], "").read_bytes(), self.pdf)
+        lib.run("ask")
+        self.assertTrue(lib.results()[0]["in_library"])
+        with closing(Catalog(self.root, "b"*32)) as other:
+            self.assertIsNone(other.find(DOI))
+            self.assertIsNone(other.open_item(item["key"], ""))
+        self.assertEqual(self.upload(self.pdf, owner="b"*32)[0], 201)
+        self.assertEqual(len(list(self.root.rglob("pdf/*/*.pdf"))), 1)
+
+    def test_prepare_skips_invalid_and_duplicate_before_transfer(self):
+        self.assertEqual(self.upload(b"", filename="bad", length=10**8, preview=True)[0], 400)
+        self.assertEqual(self.upload(b"", length=10**8, preview=True)[0], 200)
+        self.assertEqual(self.upload(self.pdf)[0], 201)
+        self.assertEqual(self.upload(b"", length=10**8, preview=True)[0], 409)
+        self.assertEqual(self.upload(b"", owner="b"*32, length=10**8, preview=True)[0], 200)
+
+    def test_upload_rejects_bad_files_and_continues(self):
+        for body, opts in [(b"", {}), (b"not a pdf", {}), (self.pdf, {"length": len(self.pdf)+1}),
+                           (self.pdf, {"filename":"bad.pdf"}), (self.pdf, {"filename":"10.1234_abc - title.pdf"}),
+                           (self.pdf, {"filename":"10.1234_abc__si1.pdf"}),
+                           (self.pdf, {"filename":"../10.1234_abc.pdf"})]:
+            self.assertEqual(self.upload(body, **opts)[0], 400)
+        self.assertEqual(self.upload(self.pdf, origin="http://other.test")[0], 403)
+        self.assertEqual(self.upload(self.pdf)[0], 201)
+        self.assertFalse(list((self.root/"literature").glob("tmp*")))
+
+    def test_upload_preserves_disk_reserve_and_shared_capacity(self):
+        self.assertEqual(self.upload(self.pdf, free=15*1024**3)[0], 507)
+        self.assertEqual(self.upload(self.pdf, length=21*1024**3)[0], 507)
+        self.assertEqual(self.upload(self.pdf, length=20*1024**3)[1]["error"], "上传中断，请重新选择 PDF")
+        self.assertEqual(self.upload(self.pdf)[0], 201)
+        self.assertEqual(self.upload(self.pdf, owner="b"*32, length=20*1024**3)[0], 507)
+
+    def test_names_preserve_suffix_and_existing_metadata(self):
+        self.assertEqual(app.upload_paper("10.1234_foo_bar.pdf")["doi"], "10.1234/foo_bar")
+        src = self.root / "paper.pdf"
+        src.write_bytes(self.pdf)
+        with closing(Catalog(self.root, "a"*32)) as catalog:
+            catalog.store(paper("W1"), src, "OpenAlex", legacy=True)
+            self.assertEqual(self.upload(self.pdf)[0], 409)
+            self.assertEqual(catalog.page(DOI, 0)["items"][0]["title"], "Platinum")
+
+    def test_upload_streams_beyond_download_limit(self):
+        # Padding after the header is a PDF comment, leaving the trailer intact.
+        data = self.pdf.replace(b"%%EOF", b"%" + b"x"*1024**2 + b"\n%%EOF")
+        with patch("app.config", return_value={"limits":{"pdf_mb":1}}):
+            self.assertEqual(self.upload(data)[0], 201)
 
     def test_migrate_history_with_backup_and_scope(self):
         owner = "a" * 32
@@ -166,7 +249,9 @@ class CatalogTests(unittest.TestCase):
             return handler
 
         for route in ("/library/1", "/pdf/W7.pdf?id=" + qid):
-            self.assertEqual(get(route, owner).wfile.getvalue(), self.pdf)
+            response = get(route, owner)
+            self.assertEqual(response.wfile.getvalue(), self.pdf)
+            self.assertEqual(response.headers_for.call_args.kwargs["inline"], "10.1234_abc.pdf")
             get(route, "f" * 32).send_error.assert_called_once_with(404)
         get("/pdf/W8.pdf?id=" + qid, owner).send_error.assert_called_once_with(404)
 

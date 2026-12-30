@@ -14,11 +14,12 @@ import zipfile
 from contextlib import closing, contextmanager
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from urllib.parse import parse_qs, quote, urlsplit
+from urllib.parse import parse_qs, quote, unquote, urlsplit
 
 from batch_export import Batch, pdf_name, search_csv
 from chemcrow_tools import doi_lookup
-from chemcrow_tools.catalog import Catalog, history_files, import_files, manifest_files
+from chemcrow_tools.catalog import Catalog, history_files, import_files, manifest_files, upload_paper
+from providers import validate_pdf
 from library import Library, dumps
 from providers import ApiError, BudgetError
 from settings import DATA, ROOT, config, digest
@@ -30,6 +31,7 @@ job = {}
 checks = {}
 check_slot = threading.Semaphore(1)
 checks_lock = threading.Lock()
+upload_slot = threading.Lock()
 
 
 @contextmanager
@@ -246,7 +248,7 @@ class Handler(BaseHTTPRequestHandler):
         self.new_session = secrets.token_hex(32)
         return digest(self.new_session)[:32]
 
-    def headers_for(self, status, mime, size, attachment=None):
+    def headers_for(self, status, mime, size, attachment=None, *, inline=None):
         self.send_response(status)
         self.send_header("Content-Type", mime)
         self.send_header("Content-Length", str(size))
@@ -255,8 +257,9 @@ class Handler(BaseHTTPRequestHandler):
             self.send_header("Set-Cookie", f"hsw_papers={self.new_session}; Path=/; HttpOnly; SameSite=Lax; Max-Age=2592000")
         self.send_header("X-Content-Type-Options", "nosniff")
         self.send_header("Content-Security-Policy", "default-src 'self'; frame-ancestors 'none'; base-uri 'none'")
-        if attachment:
-            self.send_header("Content-Disposition", "attachment; filename*=UTF-8''" + quote(attachment, safe=""))
+        if attachment or inline:
+            mode = "attachment" if attachment else "inline"
+            self.send_header("Content-Disposition", mode + "; filename*=UTF-8''" + quote(attachment or inline, safe=""))
         self.end_headers()
 
     def respond(self, obj, code=200):
@@ -279,22 +282,26 @@ class Handler(BaseHTTPRequestHandler):
         path = urlsplit(self.path).path
         params = parse_qs(urlsplit(self.path).query)
         qid = params.get("id", [""])[0]
+        inline = None
         try:
             if path == "/library":
                 offset = int(params.get("offset", ["0"])[0])
                 if not 0 <= offset <= 100000000:
                     raise ValueError("无效页码")
                 with closing(Catalog(DATA, self.scope())) as catalog:
-                    return self.respond(catalog.page(params.get("q", [""])[0][:400], offset))
+                    return self.respond(catalog.page(params.get("q", [""])[0][:600], offset))
             if re.fullmatch(r"/library/[0-9]{1,18}", path):
                 name = params.get("attachment", [""])[0]
                 with closing(Catalog(DATA, self.scope())) as catalog:
-                    file = catalog.open_item(int(path.split("/")[-1]), name)
+                    key = int(path.split("/")[-1])
+                    file = catalog.open_item(key, name)
+                    if file and not name:
+                        inline = catalog.filename(key)
                 if not file:
                     return self.send_error(404)
                 with file.open("rb") as stream:
                     mime = "application/octet-stream" if name else "application/pdf"
-                    self.headers_for(200, mime, file.stat().st_size, name)
+                    self.headers_for(200, mime, file.stat().st_size, name, inline=inline)
                     return shutil.copyfileobj(stream, self.wfile)
             if path == "/state":
                 return self.respond(state(qid, self.scope()))
@@ -322,8 +329,10 @@ class Handler(BaseHTTPRequestHandler):
             elif re.fullmatch(r"/pdf/(?:W|PMC|L)[0-9]+\.pdf", path):
                 with Library(cfg) as lib:
                     wid = path[5:-4]
-                    if not any(p["id"] == wid and p["pdf"] == "saved" for p in lib.results()):
+                    paper = next((p for p in lib.results() if p["id"] == wid and p["pdf"] == "saved"), None)
+                    if not paper:
                         return self.send_error(404)
+                    inline = pdf_name(paper, set())
                     file = lib.file_path(wid)
             else:
                 return self.send_error(404)
@@ -333,14 +342,75 @@ class Handler(BaseHTTPRequestHandler):
             if file.suffix == ".js":
                 mime = "text/javascript"
             with file.open("rb") as stream:
-                self.headers_for(200, mime, file.stat().st_size)
+                self.headers_for(200, mime, file.stat().st_size, inline=inline)
                 shutil.copyfileobj(stream, self.wfile)
         except ERRORS as exc:
             self.respond({"error": str(exc)}, 400)
 
+    def upload(self, preview=False):
+        # The request body is the PDF itself. Never use a client filename as a path.
+        if self.headers.get_content_type() != "application/pdf":
+            return self.respond({"error": "请选择 PDF 文件"}, 415)
+        if self.headers.get("Transfer-Encoding") or len(self.headers.get_all("Content-Length", [])) != 1:
+            return self.respond({"error": "无法确认文件大小"}, 400)
+        size = int(self.headers.get("X-Paper-Size", "0") if preview else self.headers["Content-Length"])
+        if size <= 0:
+            return self.respond({"error": "请选择非空 PDF"}, 400)
+        paper = upload_paper(unquote(self.headers.get("X-Paper-Name", ""), errors="strict"))
+        if not upload_slot.acquire(blocking=False):
+            return self.respond({"error": "正在处理其他上传，请稍后重试"}, 429)
+        try:
+            with closing(Catalog(DATA, self.scope())) as catalog, tempfile.TemporaryDirectory(dir=catalog.base) as tmp:
+                existing = catalog.db.execute("SELECT * FROM documents WHERE owner=? AND ref=?",
+                                              (catalog.owner, paper["doi"])).fetchone()
+                if existing and catalog.intact(existing, verify=True):
+                    return self.respond({"error": "该 DOI 已入库，原文件已保留", "doi": paper["doi"]}, 409)
+                if existing:
+                    paper = json.loads(existing["paper"])
+                # One active upload per service. Protect the host across requests and cookie changes.
+                disk = shutil.disk_usage(tmp)
+                reserve = max(2 * 1024**3, disk.total * 15 // 100)
+                if size > disk.free - reserve:
+                    return self.respond({"error": "剩余空间不足，已预留系统运行空间"}, 507)
+                if self.server.public_host:
+                    used = catalog.db.execute(
+                        "SELECT coalesce(sum(size),0) FROM documents WHERE origin='手动上传'").fetchone()[0]
+                    if used + size > disk.total // 5:
+                        return self.respond({"error": "公网文献库的手动上传总容量不足"}, 507)
+                if preview:
+                    return self.respond({"doi": paper["doi"]})
+                path = Path(tmp) / "upload.pdf"
+                with path.open("wb") as out:
+                    since_check = 0
+                    while size:
+                        if since_check >= 8 * 1024**2:
+                            if size > shutil.disk_usage(tmp).free - reserve:
+                                return self.respond({"error": "可用空间不足，上传已停止"}, 507)
+                            since_check = 0
+                        chunk = self.rfile.read(min(size, 65536))
+                        if not chunk:
+                            raise ValueError("上传中断，请重新选择 PDF")
+                        out.write(chunk)
+                        size -= len(chunk)
+                        since_check += len(chunk)
+                validate_pdf(path)
+                if not catalog.store(paper, path, "手动上传"):
+                    return self.respond({"error": "该 DOI 已入库，原文件已保留", "doi": paper["doi"]}, 409)
+                return self.respond({"doi": paper["doi"]}, 201)
+        finally:
+            upload_slot.release()
+
     def do_POST(self):
-        if (not self.allowed_host() or self.path != "/action" or self.headers.get("Origin") != "http://" + self.headers["Host"]
-                or self.headers.get_content_type() != "application/json"):
+        if not self.allowed_host() or self.headers.get("Origin") != "http://" + self.headers["Host"]:
+            return self.send_error(403)
+        if self.path in ("/library/upload", "/library/prepare"):
+            try:
+                return self.upload(preview=self.path == "/library/prepare")
+            except (ValueError, ApiError) as exc:
+                return self.respond({"error": str(exc)}, 400)
+            except (OSError, sqlite3.Error):
+                return self.respond({"error": "无法保存 PDF，请稍后重试"}, 500)
+        if self.path != "/action" or self.headers.get_content_type() != "application/json":
             return self.send_error(403)
         try:
             size = int(self.headers.get("Content-Length", 0))

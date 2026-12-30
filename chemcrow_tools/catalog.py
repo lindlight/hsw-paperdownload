@@ -14,6 +14,7 @@ from functools import lru_cache
 from pathlib import Path
 
 import providers
+from batch_export import pdf_name
 from settings import digest
 from . import sources
 
@@ -55,6 +56,15 @@ def snapshot(root, version):
 
 def reference(p):
     return sources.doi(p.get("doi")) or "id:" + p["id"]
+
+
+def upload_paper(filename):
+    # Reverse the first Windows-safe separator only. Later underscores belong to the suffix.
+    match = re.fullmatch(r'(10\.\d{4,9})_([^\s\x00-\x1f<>:"/\\|?*]+)\.pdf', filename, re.I)
+    doi = sources.doi(match[1] + "/" + match[2]) if match else ""
+    if not doi or re.search(r"(?:__main|__si\d+|\.pdf)$", doi):
+        raise ValueError("请按 DOI 命名，例如 10.1021_acs.nanolett.4c02228.pdf")
+    return dict(id=sources.identifier("doi", doi), doi=doi, title=doi)
 
 
 def checksum(path):
@@ -154,12 +164,14 @@ class Catalog:
                 info.setdefault("abstract", "")
                 info.setdefault("authors", [])
                 shared = bool(self.owner and origin == "ChemCrow · PMC" and info["doi"])
-                self.db.execute("""INSERT INTO documents(owner,ref,paper,origin,sha,size,shared)
+                inserted = self.db.execute("""INSERT INTO documents(owner,ref,paper,origin,sha,size,shared)
                                    VALUES(?,?,?,?,?,?,?) ON CONFLICT(owner,ref) DO UPDATE SET
                                    paper=excluded.paper, origin=excluded.origin, sha=excluded.sha,
-                                   size=excluded.size, shared=excluded.shared""",
+                                   size=excluded.size, shared=excluded.shared
+                                   WHERE documents.sha=?""",
                                 (self.owner, ref, json.dumps(info, ensure_ascii=False), origin or "未记录",
-                                 sha, size, shared))
+                                 sha, size, shared, row["sha"] if row else None))
+                return bool(inserted.rowcount)
         return True
 
     def claim_public(self, row):
@@ -170,9 +182,10 @@ class Catalog:
                                 (self.owner, row["ref"], row["paper"], row["origin"], row["sha"], row["size"]))
 
     def page(self, term, offset):
-        where = """owner=? AND (instr(lower(ref),?) OR instr(lower(json_extract(paper,'$.title')),?)
-                   OR instr(lower(json_extract(paper,'$.authors')),?))"""
-        args = (self.owner, term.lower(), term.lower(), term.lower())
+        where = """owner=? AND (instr(lower(json_extract(paper,'$.doi')),?)
+                   OR instr(lower(json_extract(paper,'$.title')),?))"""
+        term = term.strip()
+        args = (self.owner, sources.doi(term) or term.lower(), term.lower())
         total = self.db.execute("SELECT count(*) FROM documents WHERE " + where, args).fetchone()[0]
         items = []
         for row in self.db.execute("SELECT * FROM documents WHERE " + where + " ORDER BY id DESC LIMIT 25 OFFSET ?",
@@ -180,10 +193,14 @@ class Catalog:
             info = json.loads(row["paper"])
             files = self.db.execute("SELECT name FROM supplements WHERE owner=? AND ref=? ORDER BY name",
                                     (self.owner, row["ref"]))
-            items.append(dict(key=row["id"], title=info["title"], doi=info["doi"], year=info.get("year"),
-                              origin=row["origin"], available=self.intact(row, verify=True), added=row["added"],
+            items.append(dict(key=row["id"], title=info["title"], doi=info["doi"],
+                              available=self.intact(row, verify=True),
                               attachments=[r[0] for r in files]))
         return dict(total=total, items=items)
+
+    def filename(self, key):
+        row = self.db.execute("SELECT paper FROM documents WHERE owner=? AND id=?", (self.owner, key)).fetchone()
+        return pdf_name(json.loads(row["paper"]), set()) if row else None
 
     def open_item(self, key, name):
         row = self.db.execute("SELECT * FROM documents WHERE owner=? AND id=?", (self.owner, key)).fetchone()

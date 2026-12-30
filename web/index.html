@@ -60,14 +60,33 @@
 </main>
 <dialog id="shelf" aria-labelledby="shelfTitle">
   <div class="shelfRow"><h2 id="shelfTitle">我的文献库</h2>
-    <button id="closeShelf" aria-label="关闭文献库">关闭</button>
+    <div class="shelfRow">
+      <button id="choosePdf" class="primary" type="button">
+        <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <path d="M12 16V3m-5 5 5-5 5 5M4 16v4h16v-4"/>
+        </svg><span id="chooseText">上传 PDF（可多选）</span>
+      </button>
+      <button id="closeShelf" aria-label="关闭文献库">关闭</button>
+    </div>
   </div>
-  <input id="shelfQuery" type="search" placeholder="按 DOI、标题或作者查找" aria-label="查找已收录文献" maxlength="400">
-  <div class="shelfRow">
-    <span id="shelfStatus" role="status"></span>
-    <div><button id="prevPage">上一页</button><button id="nextPage">下一页</button></div>
+  <input id="pdfFiles" type="file" accept=".pdf,application/pdf" multiple hidden>
+  <div id="uploadPanel" hidden>
+    <p id="uploadStatus" role="status"></p>
+    <div id="uploadQueue"></div>
+    <div class="shelfRow">
+      <button id="leaveUpload" type="button">返回文献库</button>
+      <button id="submitUpload" type="button" class="primary">开始上传</button>
+    </div>
   </div>
-  <div id="shelfItems"></div>
+  <div id="shelfList">
+    <p class="uploadHint">文件名请用 DOI，将 / 换成 _，例如 10.1021_acs.nanolett.4c02228.pdf</p>
+    <input id="shelfQuery" type="search" placeholder="按 DOI 或标题查找" aria-label="按 DOI 或标题查找" maxlength="600">
+    <div class="shelfRow">
+      <span id="shelfStatus" role="status"></span>
+      <div><button id="prevPage">上一页</button><button id="nextPage">下一页</button></div>
+    </div>
+    <div id="shelfItems"></div>
+  </div>
 </dialog>
 <dialog id="pdfDialog" aria-labelledby="pdfHeading" aria-describedby="pdfMessage">
   <h2 id="pdfHeading"></h2>
