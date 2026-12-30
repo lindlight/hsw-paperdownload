@@ -12,7 +12,7 @@ from pathlib import Path
 
 import providers
 import chemcrow_tools as cc
-from chemcrow_tools import LitSearch, sources, fulltext, doi_lookup
+from chemcrow_tools import LitSearch, sources, fulltext, doi_lookup, retention
 from chemcrow_tools.catalog import Catalog, reference
 from chemcrow_tools.titles import title_fields
 from providers import ApiError, BudgetError
@@ -109,6 +109,14 @@ class Library:
         self.db = sqlite3.connect(self.folder / "library.sqlite", timeout=10)
         self.db.row_factory = sqlite3.Row
         self.db.executescript(SCHEMA)
+        profile = "public" if cfg.get("owner") else "local"
+        self.link_days = cfg["cache"][profile]["link_days"]
+        link_check = [today(), self.link_days]
+        if self.link_days and self.get("link_check") != link_check:
+            with self.db:
+                self.db.execute("BEGIN IMMEDIATE")
+                retention.sweep_links(self.db, self.link_days, link_check[0])
+                self.db.execute("INSERT OR REPLACE INTO state VALUES('link_check',?)", (dumps(link_check),))
         self.usage_lock = threading.RLock()
         self.usage = sqlite3.connect(Path(root) / "usage.sqlite", timeout=10, check_same_thread=False)
         self.workers = ThreadPoolExecutor(max_workers=3)
@@ -239,6 +247,7 @@ class Library:
         return plan
 
     def ingest(self, paper, source, *, merge_only=False):
+        retention.expire_links(paper, self.link_days, today())
         if "s2_pdf" in paper and source.get("route") == "semantic_scholar":
             paper["s2_checked_day"] = today()
         if not paper.get("title_parts"):
@@ -265,7 +274,10 @@ class Library:
             if paper.get("s2_checked_day"):
                 old["s2_checked_day"] = paper["s2_checked_day"]
             if paper.get("epmc_links"):
-                old["epmc_links"] = list(dict.fromkeys(paper["epmc_links"] + old.get("epmc_links", [])))
+                old["epmc_links"] = paper["epmc_links"]
+            for key, day in paper.get("link_dates", {}).items():
+                if paper.get(key) and old.get(key) == paper[key]:
+                    old.setdefault("link_dates", {})[key] = day
             if old.get("pmc_pdf") and status == "missing":
                 status = "ready"
             if paper["id"].startswith("W") and not old["id"].startswith("W"):
@@ -838,6 +850,7 @@ class Library:
                 for ref, info in links.items():
                     for paper in pending[ref]:
                         update = dict(info, s2_checked_day=day)
+                        retention.stamp_links(update, day)
                         if paper.get("pmcid"):
                             update.pop("pmcid", None)
                         if update.get("s2_pdf") or update.get("pmcid"):
@@ -865,6 +878,7 @@ class Library:
                 return None
 
         def mark(wid, info):
+            retention.stamp_links(info, today())
             with self.db:
                 self.db.execute("""UPDATE records SET paper=json_patch(paper,?),pdf='ready',error=''
                                    WHERE id=? AND stage='include' AND pdf IN ('missing','failed')""", (dumps(info), wid))

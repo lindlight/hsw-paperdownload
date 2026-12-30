@@ -11,7 +11,7 @@
 <header>
   <button id="home"><span class="book" aria-hidden="true"></span>文献助手</button>
   <div class="history">
-    <button id="library" aria-haspopup="dialog">我的文献库</button>
+    <button id="library" aria-haspopup="dialog">文献库</button>
     <button id="history" aria-expanded="false" aria-controls="recent"><span class="clock" aria-hidden="true"></span>历史记录</button>
     <div id="recent" hidden></div>
   </div>
@@ -59,16 +59,17 @@
   </section>
 </main>
 <dialog id="shelf" aria-labelledby="shelfTitle">
-  <div class="shelfRow"><h2 id="shelfTitle">我的文献库</h2>
+  <div class="shelfRow"><h2 id="shelfTitle">文献库</h2>
     <div class="shelfRow">
       <button id="choosePdf" class="primary" type="button">
         <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
           <path d="M12 16V3m-5 5 5-5 5 5M4 16v4h16v-4"/>
-        </svg><span id="chooseText">上传 PDF（可多选）</span>
+        </svg><span id="chooseText">上传到共享库</span>
       </button>
       <button id="closeShelf" aria-label="关闭文献库">关闭</button>
     </div>
   </div>
+  <p class="uploadHint">上传的 PDF 可供本站所有人检索和下载。请只上传有权共享的文献。</p>
   <input id="pdfFiles" type="file" accept=".pdf,application/pdf" multiple hidden>
   <div id="uploadPanel" hidden>
     <p id="uploadStatus" role="status"></p>
@@ -79,7 +80,7 @@
     </div>
   </div>
   <div id="shelfList">
-    <p class="uploadHint">文件名请用 DOI，将 / 换成 _，例如 10.1021_acs.nanolett.4c02228.pdf</p>
+    <p class="uploadHint">可多选文件。请用 DOI 命名，将 / 换成 _，例如 10.1021_acs.nanolett.4c02228.pdf</p>
     <input id="shelfQuery" type="search" placeholder="按 DOI 或标题查找" aria-label="按 DOI 或标题查找" maxlength="600">
     <div class="shelfRow">
       <span id="shelfStatus" role="status"></span>

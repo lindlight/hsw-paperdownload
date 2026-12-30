@@ -19,6 +19,10 @@
       }
     }
   },
+  "cache": {
+    "local": {"auto_cleanup": false, "history_days": 0, "link_days": 30},
+    "public": {"auto_cleanup": true, "history_days": 30, "link_days": 7}
+  },
   "fulltext": {
     "multi_source": true
   },

@@ -526,12 +526,6 @@ async function showShelf(offset) {
         save.download = ""
         block.append(link("打开 PDF ↗", url), save)
       } else block.append(element("span", "文件缺失，请重新上传"))
-      item.attachments.forEach((name,i) => {
-        const a = link("附件 " + (i+1) + " · " + name.split(".").pop().toUpperCase(), url + "?attachment=" + encodeURIComponent(name))
-        a.title = name
-        a.download = name
-        block.append(a)
-      })
       list.append(block)
     }
   } catch (error) {
@@ -556,7 +550,7 @@ function updateQueue() {
   $("leaveUpload").textContent = pending.length ? "取消并返回" : "返回文献库"
   $("submitUpload").hidden = !pending.length
   $("submitUpload").disabled = uploading
-  $("submitUpload").textContent = uploading ? "正在上传…" : "上传 " + pending.length + " 篇"
+  $("submitUpload").textContent = uploading ? "正在上传…" : "共享上传 " + pending.length + " 篇"
 }
 
 function leaveUpload() {
@@ -565,7 +559,7 @@ function leaveUpload() {
   $("uploadQueue").replaceChildren()
   $("uploadPanel").hidden = true
   $("shelfList").hidden = false
-  $("chooseText").textContent = "上传 PDF（可多选）"
+  $("chooseText").textContent = "上传到共享库"
   $("shelfQuery").value = ""
   showShelf(0)
   $("shelfQuery").focus()
@@ -596,6 +590,7 @@ function addUpload(file) {
 async function sendPdf(row) {
   const headers = {
     "Content-Type": "application/pdf",
+    "X-Paper-Visibility": "shared",
     "X-Paper-Name": encodeURIComponent(row.file.name)
   }
   row.message.textContent = "正在核对 DOI 和可用空间…"
@@ -646,7 +641,7 @@ $("submitUpload").onclick = async () => {
       const status = await sendPdf(row)
       row.done = true
       row.saved = status === 201
-      row.message.textContent = row.saved ? "已入库" : "该 DOI 已入库，已跳过"
+      row.message.textContent = row.saved ? "已共享，所有人可下载" : "共享库已有该 DOI，已跳过"
       row.file = null
       row.remove.hidden = true
     } catch (error) {

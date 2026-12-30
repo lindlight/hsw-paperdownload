@@ -32,6 +32,10 @@ CREATE TABLE supplements(
 );
 """,)
 _init = threading.Lock()
+# A reserved owner gives all contributions a single (owner, DOI) uniqueness constraint.
+# Browser owners are hex strings. Never infer sharing from an old file's origin alone.
+UPLOADS = "@uploads"
+VISIBLE = "(owner=:owner OR (owner=:uploads AND shared=1))"
 WID = re.compile(r"(?:W|PMC|L)[0-9]+")
 FIELDS = "id title title_parts doi abstract authors journal year date pmid pmcid epmc_ref s2_id openalex_id preprint"
 
@@ -102,13 +106,11 @@ class Catalog:
     def close(self):
         self.db.close()
 
-    def path(self, row, supplement=False):
-        sub = "supplementary" if supplement else "pdf"
-        name = row["sha"] + ("" if supplement else ".pdf")
-        return self.base / sub / name[:2] / name
+    def path(self, row):
+        return self.base / "pdf" / row["sha"][:2] / (row["sha"] + ".pdf")
 
-    def intact(self, row, supplement=False, verify=False):
-        path = self.path(row, supplement)
+    def intact(self, row, verify=False):
+        path = self.path(row)
         try:
             stat = path.stat()
             return (path.is_file() and not path.is_symlink() and stat.st_size == row["size"]
@@ -121,25 +123,21 @@ class Catalog:
                                   ORDER BY owner=? DESC, id""", (ref, self.owner, self.owner))
         return next((r for r in rows if self.intact(r, verify=verify)), None)
 
-    def store(self, paper, source, origin, *, legacy=False, attachment=None):
+    def store(self, paper, source, origin, *, legacy=False):
         """Provider downloads have been validated before rename. Revalidate legacy PDFs."""
         ref = reference(paper)
         if not WID.fullmatch(paper["id"]) or not source.is_file() or source.is_symlink() or not source.stat().st_size:
             raise ValueError("文件缺失或无效")
-        if attachment:
-            row = self.db.execute("SELECT * FROM supplements WHERE owner=? AND ref=? AND name=?",
-                                  (self.owner, ref, attachment)).fetchone()
-        else:
-            row = self.db.execute("SELECT * FROM documents WHERE owner=? AND ref=?", (self.owner, ref)).fetchone()
-        if row and self.intact(row, bool(attachment), verify=True):
+        row = self.db.execute("SELECT * FROM documents WHERE owner=? AND ref=?", (self.owner, ref)).fetchone()
+        if row and self.intact(row, verify=True):
             return False
-        if legacy and (not attachment or source.suffix.lower() == ".pdf"):
+        if legacy:
             providers.validate_pdf(source)
         sha = checksum(source)
         size = source.stat().st_size
         blob = dict(sha=sha, size=size)
-        path = self.path(blob, bool(attachment))
-        if not self.intact(blob, bool(attachment), verify=True):
+        path = self.path(blob)
+        if not self.intact(blob, verify=True):
             path.parent.mkdir(parents=True, exist_ok=True)
             # An independent copy prevents later edits of a legacy file from changing the archive.
             if legacy:
@@ -155,60 +153,59 @@ class Catalog:
             else:
                 source.replace(path)
         with self.db:
-            if attachment:
-                self.db.execute("INSERT OR REPLACE INTO supplements VALUES(?,?,?,?,?)",
-                                (self.owner, ref, attachment, sha, size))
-            else:
-                info = {k: paper[k] for k in FIELDS.split() if k in paper}
-                info.update(doi=sources.doi(paper.get("doi")), available=bool(paper.get("available")))
-                info.setdefault("abstract", "")
-                info.setdefault("authors", [])
-                shared = bool(self.owner and origin == "ChemCrow · PMC" and info["doi"])
-                inserted = self.db.execute("""INSERT INTO documents(owner,ref,paper,origin,sha,size,shared)
-                                   VALUES(?,?,?,?,?,?,?) ON CONFLICT(owner,ref) DO UPDATE SET
-                                   paper=excluded.paper, origin=excluded.origin, sha=excluded.sha,
-                                   size=excluded.size, shared=excluded.shared
-                                   WHERE documents.sha=?""",
-                                (self.owner, ref, json.dumps(info, ensure_ascii=False), origin or "未记录",
-                                 sha, size, shared, row["sha"] if row else None))
-                return bool(inserted.rowcount)
-        return True
+            info = {k: paper[k] for k in FIELDS.split() if k in paper}
+            info.update(doi=sources.doi(paper.get("doi")), available=bool(paper.get("available")))
+            info.setdefault("abstract", "")
+            info.setdefault("authors", [])
+            shared = bool(info["doi"] and ((self.owner == UPLOADS and origin == "手动上传")
+                                         or (self.owner and origin == "ChemCrow · PMC")))
+            inserted = self.db.execute("""INSERT INTO documents(owner,ref,paper,origin,sha,size,shared)
+                               VALUES(?,?,?,?,?,?,?) ON CONFLICT(owner,ref) DO UPDATE SET
+                               paper=excluded.paper, origin=excluded.origin, sha=excluded.sha,
+                               size=excluded.size, shared=excluded.shared
+                               WHERE documents.sha=?""",
+                            (self.owner, ref, json.dumps(info, ensure_ascii=False), origin or "未记录",
+                             sha, size, shared, row["sha"] if row else None))
+            return bool(inserted.rowcount)
 
     def claim_public(self, row):
-        if row["shared"] and row["owner"] != self.owner:
+        # Shared uploads are already visible to every reader. Only copy a PMC citation.
+        if row["shared"] and row["owner"] not in (self.owner, UPLOADS):
             with self.db:
                 self.db.execute("""INSERT OR IGNORE INTO documents(owner,ref,paper,origin,sha,size,shared)
                                    VALUES(?,?,?,?,?,?,0)""",
                                 (self.owner, row["ref"], row["paper"], row["origin"], row["sha"], row["size"]))
 
     def page(self, term, offset):
-        where = """owner=? AND (instr(lower(json_extract(paper,'$.doi')),?)
-                   OR instr(lower(json_extract(paper,'$.title')),?))"""
+        # Keep the reader's existing title when a private and a shared copy have the same DOI.
+        where = VISIBLE + """ AND (owner=:owner OR NOT EXISTS (
+                     SELECT 1 FROM documents AS mine WHERE mine.owner=:owner AND mine.ref=documents.ref))
+                   AND (instr(lower(json_extract(paper,'$.doi')),:doi)
+                        OR instr(lower(json_extract(paper,'$.title')),:title))"""
         term = term.strip()
-        args = (self.owner, sources.doi(term) or term.lower(), term.lower())
+        args = dict(owner=self.owner, uploads=UPLOADS, doi=sources.doi(term) or term.lower(),
+                    title=term.lower(), offset=offset)
         total = self.db.execute("SELECT count(*) FROM documents WHERE " + where, args).fetchone()[0]
         items = []
-        for row in self.db.execute("SELECT * FROM documents WHERE " + where + " ORDER BY id DESC LIMIT 25 OFFSET ?",
-                                   (*args, offset)):
+        for row in self.db.execute("SELECT * FROM documents WHERE " + where + " ORDER BY id DESC LIMIT 25 OFFSET :offset",
+                                   args):
             info = json.loads(row["paper"])
-            files = self.db.execute("SELECT name FROM supplements WHERE owner=? AND ref=? ORDER BY name",
-                                    (self.owner, row["ref"]))
             items.append(dict(key=row["id"], title=info["title"], doi=info["doi"],
-                              available=self.intact(row, verify=True),
-                              attachments=[r[0] for r in files]))
+                              available=self.intact(row, verify=True)))
         return dict(total=total, items=items)
 
+    def visible_item(self, key):
+        return self.db.execute("SELECT * FROM documents WHERE id=:key AND " + VISIBLE,
+                               dict(owner=self.owner, uploads=UPLOADS, key=key)).fetchone()
+
     def filename(self, key):
-        row = self.db.execute("SELECT paper FROM documents WHERE owner=? AND id=?", (self.owner, key)).fetchone()
+        row = self.visible_item(key)
         return pdf_name(json.loads(row["paper"]), set()) if row else None
 
-    def open_item(self, key, name):
-        row = self.db.execute("SELECT * FROM documents WHERE owner=? AND id=?", (self.owner, key)).fetchone()
-        if row and name:
-            row = self.db.execute("SELECT * FROM supplements WHERE owner=? AND ref=? AND name=?",
-                                  (self.owner, row["ref"], name)).fetchone()
-        if row and self.intact(row, bool(name), verify=True):
-            return self.path(row, bool(name))
+    def open_item(self, key):
+        row = self.visible_item(key)
+        if row and self.intact(row, verify=True):
+            return self.path(row)
 
 
 def history_files(root, original):
@@ -232,11 +229,11 @@ def history_files(root, original):
                 continue
             paper = json.loads(data)
             if paper.get("id") == wid and sources.doi(paper.get("doi")) == sources.doi(doi):
-                yield owner, paper, directory / "pdf" / (wid + ".pdf"), paper.get("pdf_source"), None
+                yield owner, paper, directory / "pdf" / (wid + ".pdf"), paper.get("pdf_source")
 
 
 def manifest_files(folder):
-    """Only trust explicit main/SI roles in a local completion.csv, never review subfolders."""
+    """Only trust explicit main PDFs in a local completion.csv, never review subfolders."""
     with (folder / "completion.csv").open(encoding="utf-8-sig", newline="") as f:
         for row in csv.DictReader(f):
             doi = sources.doi(row["doi"])
@@ -245,20 +242,17 @@ def manifest_files(folder):
             paper = dict(doi=doi, id=sources.identifier("doi", doi), title=doi)
             main = row["main_file"]
             if main and Path(main).name == main and main.lower().endswith("__main.pdf"):
-                yield "", paper, folder / main, "本机归档", None
-            for name in row["si_files"].split("|"):
-                if name and Path(name).name == name and re.fullmatch(r".+__si\d+\.[A-Za-z0-9]+", name):
-                    yield "", paper, folder / name, "本机归档", name
+                yield "", paper, folder / main, "本机归档"
 
 
 def import_files(root, files):
-    counts = dict(imported=0, supplements=0, existing=0, skipped=0)
+    counts = dict(imported=0, existing=0, skipped=0)
     with closing(Catalog(root)) as catalog:
-        for owner, paper, source, origin, name in files:
+        for owner, paper, source, origin in files:
             catalog.owner = owner
             try:
-                inserted = catalog.store(paper, source, origin, legacy=True, attachment=name)
-                counts[("supplements" if name else "imported") if inserted else "existing"] += 1
+                inserted = catalog.store(paper, source, origin, legacy=True)
+                counts["imported" if inserted else "existing"] += 1
             except (OSError, ValueError, providers.ApiError) as exc:
                 counts["skipped"] += 1
                 print("跳过历史文件", source.name, type(exc).__name__, flush=True)

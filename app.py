@@ -17,8 +17,8 @@ from pathlib import Path
 from urllib.parse import parse_qs, quote, unquote, urlsplit
 
 from batch_export import Batch, pdf_name, search_csv
-from chemcrow_tools import doi_lookup
-from chemcrow_tools.catalog import Catalog, history_files, import_files, manifest_files, upload_paper
+from chemcrow_tools import doi_lookup, retention
+from chemcrow_tools.catalog import UPLOADS, Catalog, history_files, import_files, manifest_files, upload_paper
 from providers import validate_pdf
 from library import Library, dumps
 from providers import ApiError, BudgetError
@@ -96,6 +96,7 @@ def state(qid, scope=""):
     with Library(cfg) as lib:
         papers = lib.results() if qid else []
         for paper in papers:
+            paper.pop("link_dates", None)
             paper.pop("s2_pdf", None)
             paper.pop("s2_checked_day", None)
             paper.pop("epmc_links", None)
@@ -193,6 +194,7 @@ def change(data, scope=""):
             qid = scope + digest(identity)[:24]
             with closing(sqlite3.connect(DATA / "usage.sqlite", timeout=10)) as db, db:
                 db.execute("INSERT OR REPLACE INTO queries VALUES(?,?)", (qid, question))
+                retention.touch(db, qid)
         elif action in ("download", "resume", "retry") and (qid in recent or (not scope and qid == "original")):
             question = recent.get(qid)
         else:
@@ -216,6 +218,9 @@ def change(data, scope=""):
             with checks_lock:
                 if qid in checks:
                     checks[qid].set()
+        if action != "ask" and qid != "original":
+            with closing(sqlite3.connect(DATA / "usage.sqlite", timeout=10)) as db, db:
+                retention.touch(db, qid)
         job.clear()
         job.update(id=qid, action=action, message="正在准备…")
         threading.Thread(target=background, args=(action, cfg, selected)).start()
@@ -291,17 +296,17 @@ class Handler(BaseHTTPRequestHandler):
                 with closing(Catalog(DATA, self.scope())) as catalog:
                     return self.respond(catalog.page(params.get("q", [""])[0][:600], offset))
             if re.fullmatch(r"/library/[0-9]{1,18}", path):
-                name = params.get("attachment", [""])[0]
+                if "attachment" in params:
+                    return self.send_error(404)
                 with closing(Catalog(DATA, self.scope())) as catalog:
                     key = int(path.split("/")[-1])
-                    file = catalog.open_item(key, name)
-                    if file and not name:
+                    file = catalog.open_item(key)
+                    if file:
                         inline = catalog.filename(key)
                 if not file:
                     return self.send_error(404)
                 with file.open("rb") as stream:
-                    mime = "application/octet-stream" if name else "application/pdf"
-                    self.headers_for(200, mime, file.stat().st_size, name, inline=inline)
+                    self.headers_for(200, "application/pdf", file.stat().st_size, inline=inline)
                     return shutil.copyfileobj(stream, self.wfile)
             if path == "/state":
                 return self.respond(state(qid, self.scope()))
@@ -349,6 +354,9 @@ class Handler(BaseHTTPRequestHandler):
 
     def upload(self, preview=False):
         # The request body is the PDF itself. Never use a client filename as a path.
+        # Older tabs promised private uploads. Require the updated sharing notice on both requests.
+        if self.headers.get("X-Paper-Visibility") != "shared":
+            return self.respond({"error": "上传规则已更新，请刷新页面后确认共享范围"}, 400)
         if self.headers.get_content_type() != "application/pdf":
             return self.respond({"error": "请选择 PDF 文件"}, 415)
         if self.headers.get("Transfer-Encoding") or len(self.headers.get_all("Content-Length", [])) != 1:
@@ -360,7 +368,7 @@ class Handler(BaseHTTPRequestHandler):
         if not upload_slot.acquire(blocking=False):
             return self.respond({"error": "正在处理其他上传，请稍后重试"}, 429)
         try:
-            with closing(Catalog(DATA, self.scope())) as catalog, tempfile.TemporaryDirectory(dir=catalog.base) as tmp:
+            with closing(Catalog(DATA, UPLOADS)) as catalog, tempfile.TemporaryDirectory(dir=catalog.base) as tmp:
                 existing = catalog.db.execute("SELECT * FROM documents WHERE owner=? AND ref=?",
                                               (catalog.owner, paper["doi"])).fetchone()
                 if existing and catalog.intact(existing, verify=True):
@@ -429,17 +437,52 @@ def import_history(cfg):
     print("历史文献入库", import_files(DATA, files), flush=True)
 
 
+def auto_cleanup(public):
+    """Run after legacy import, then daily. Defer when a search or PDF check is active."""
+    wait = threading.Event()
+    while True:
+        delay = 300
+        try:
+            cfg = config()
+            if not cfg["cache"]["public" if public else "local"]["auto_cleanup"]:
+                return
+            if guard.acquire(blocking=False):
+                try:
+                    with checks_lock:
+                        idle = not checks
+                    if idle:
+                        with exclusive():
+                            stats = retention.maintain(DATA, cfg, public, apply=True)
+                        print("缓存清理", stats, flush=True)
+                        delay = 86400
+                finally:
+                    guard.release()
+        except (OSError, sqlite3.Error, ValueError) as exc:
+            print("缓存清理推迟", type(exc).__name__, flush=True)
+        wait.wait(delay)
+
+
+def startup(cfg, public):
+    import_history(cfg)
+    auto_cleanup(public)
+
+
 def main():
     parser = argparse.ArgumentParser(description="本地研究文献库")
-    parser.add_argument("action", nargs="?", default="web", choices=("web", "status", "import-library", *ACTIONS))
-    parser.add_argument("--manifest-dir", type=Path, help="按指定目录的 completion.csv 导入正文和已确认附件")
+    parser.add_argument("action", nargs="?", default="web", choices=("web", "status", "import-library", "cache-status", *ACTIONS))
+    parser.add_argument("--profile", choices=("local", "public"), help="预览指定环境的缓存清理范围")
+    parser.add_argument("--manifest-dir", type=Path, help="按指定目录的 completion.csv 导入正文 PDF")
     parser.add_argument("--port", type=int, default=8765)
     parser.add_argument("--host", default="127.0.0.1")
     parser.add_argument("--public-host", help="公网 HTTP 入口的主机名和端口，按浏览器隔离记录")
     parser.add_argument("--no-browser", action="store_true")
     args = parser.parse_args()
     cfg = config()
-    if args.action == "import-library":
+    if args.action == "cache-status":
+        public = args.profile == "public" if args.profile else bool(args.public_host)
+        print("缓存策略", cfg["cache"]["public" if public else "local"])
+        print("清理预览（只读）", retention.maintain(DATA, cfg, public))
+    elif args.action == "import-library":
         with exclusive():
             import_history(cfg)
             if args.manifest_dir:
@@ -449,7 +492,7 @@ def main():
         Catalog(DATA).close()
         with ThreadingHTTPServer((args.host, args.port), Handler) as server:
             server.public_host = args.public_host
-            threading.Thread(target=import_history, args=(cfg,), daemon=True).start()
+            threading.Thread(target=startup, args=(cfg, bool(args.public_host)), daemon=True).start()
             address = f"http://127.0.0.1:{server.server_port}"
             print("文献库", address, "按 Ctrl+C 关闭", flush=True)
             if not args.no_browser:

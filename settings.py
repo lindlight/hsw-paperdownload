@@ -11,6 +11,10 @@ ROOT = Path(__file__).resolve().parent
 CONFIG = ROOT / "config" / "config.json"
 DATA = ROOT / "data"
 LITERATURE_SOURCES = ("europepmc", "semantic_scholar")
+CACHE_DEFAULTS = {
+    "local": {"auto_cleanup": False, "history_days": 0, "link_days": 30},
+    "public": {"auto_cleanup": True, "history_days": 30, "link_days": 7},
+}
 load_dotenv(ROOT / ".env")
 
 
@@ -21,6 +25,13 @@ def digest(value):
 
 def validate(cfg):
     try:
+        cache = cfg.setdefault("cache", {})
+        for profile, defaults in CACHE_DEFAULTS.items():
+            policy = cache.setdefault(profile, {})
+            for field, default in defaults.items():
+                value = policy.setdefault(field, default)
+                if type(value) is not type(default) or (type(value) is int and not 0 <= value <= 36500):
+                    raise ValueError(f"cache.{profile}.{field} 需为布尔值或对应的非负整数天数")
         research = cfg["research"]
         model = cfg["model"]
         search = cfg["search"]
