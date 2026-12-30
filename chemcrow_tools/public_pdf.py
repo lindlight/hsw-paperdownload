@@ -73,16 +73,19 @@ def fetch(url, target, max_mb, *, probe=False):
                 opts = {}
                 if probe:
                     opts["timeout"] = urllib3.Timeout(connect=10, read=12)
+                providers.pacer.wait(host)
                 raw = pool.urlopen("GET", path, redirect=False, retries=False, preload_content=False,
                                    headers=headers, **opts)
                 with requests.Response() as response:
                     response.raw = raw
                     code = raw.status
+                    delay = providers.retry_after_seconds(raw.headers.get("Retry-After"))
+                    providers.pacer.received(host, code, delay)
                     if code in (301, 302, 303, 307, 308) and raw.headers.get("Location"):
                         url = urljoin(url, raw.headers["Location"])
                         continue
                     if code in (408, 429, 500, 502, 503, 504):
-                        raise TransientError(f"全文 HTTP {code}", providers.retry_after_seconds(raw.headers.get("Retry-After")))
+                        raise TransientError(f"全文 HTTP {code}", delay)
                     if code != 200:
                         if code == 403 and raw.headers.get("cf-mitigated") == "challenge":
                             raise ApiError("HTTP 403，站点要求浏览器验证")
@@ -105,8 +108,8 @@ def fetch(url, target, max_mb, *, probe=False):
                     providers.save_content(response, target, max_mb)
                     return
         raise ApiError("全文跳转次数过多")
-    except urllib3.exceptions.SSLError:
-        raise ApiError("全文站点证书校验失败") from None
+    except urllib3.exceptions.SSLError as exc:
+        raise providers.tls_error("全文站点", exc) from None
     except (urllib3.exceptions.HTTPError, socket.gaierror, TimeoutError, ConnectionError):
         raise TransientError("全文站点连接或传输失败") from None
     except (TypeError, ValueError, UnicodeError):

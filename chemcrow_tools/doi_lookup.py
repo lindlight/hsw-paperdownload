@@ -60,7 +60,6 @@ def europe(dois, **opts):
 
 
 def scholar(dois, **opts):
-    sources.pause("s2", 1.1)
     response = providers.request("Semantic Scholar", "POST", sources.S2 + "/batch",
                                  params={"fields": sources.S2_FIELDS},
                                  json={"ids": ["DOI:" + doi for doi in dois]},

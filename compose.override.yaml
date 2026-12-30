@@ -10,5 +10,6 @@ services:
       no_proxy: *local_hosts
       PMC_HTTPS_PROXY: *host_proxy
       PDF_HTTPS_PROXY: *host_proxy
-      # Use the system proxy for every attempt instead of switching to the old 3128 fallback.
+      # Allow a short direct fallback for known catalogue hosts after transport failure.
+      LIBRARY_DIRECT_FALLBACK: "${LIBRARY_DIRECT_FALLBACK:-1}"
       SEARCH_HTTPS_PROXY: ""

@@ -67,6 +67,20 @@ class Workflow(unittest.TestCase):
         self.assertEqual(second["response_format"]["json_schema"]["schema"]["required"], ["results"])
         self.assertNotIn("private-id", str(request.call_args_list))
 
+    def test_qwen_strict_plan_and_unambiguous_json_wrappers(self):
+        model = dict(self.cfg["model"], model="qwen4-max", base_url="https://dashscope.aliyuncs.com/compatible-mode/v1")
+        model.pop("structured_output", None)
+        for raw in (json.dumps(PLAN), {"plan":PLAN}, [{k:v} for k,v in PLAN.items()],
+                    [{"type":"text","text":json.dumps(PLAN)}]):
+            content = raw if isinstance(raw, list) and "text" in raw[0] else json.dumps(raw)
+            with patch("providers.request", return_value=completion(content)) as send:
+                self.assertEqual(providers.chat(model, providers.PLAN, {}), PLAN)
+                self.assertEqual(send.call_args.kwargs["json"]["response_format"]["type"], "json_schema")
+                send.assert_called_once()
+        with patch("providers.request", return_value=completion(json.dumps([PLAN, PLAN]))):
+            with self.assertRaises(providers.ModelOutputError):
+                providers.chat(model, providers.PLAN, {})
+
     def test_public_history_is_scoped(self):
         import app
         self.enterContext(patch.object(app, "DATA", self.root))
@@ -374,6 +388,63 @@ class Workflow(unittest.TestCase):
         self.assertEqual(item["pdf"], "ready")
         self.assertNotIn("xml", item)
         self.assertNotIn("xml_error", item)
+
+    def test_search_csv_topic_exports_all_in_rank_order_without_pdf_selection(self):
+        import app
+        handler = MagicMock()
+        handler.path = "/search.csv?id=demo"
+        handler.scope.return_value = "session"
+        handler.wfile = io.BytesIO()
+        papers = [
+            dict(paper(2), title='=Test, "title"', abstract="摘要一\n摘要二", score=95,
+                 reason="相关", evidence=ABSTRACT, pdf="lookup", s2_pdf="private-url",
+                 sources=[{"route":"semantic"},{"route":"semantic_scholar"}]),
+            dict(paper(1), pdf="saved", pdf_source="PMC", score=80, pmc_pdf=True)]
+        snapshot = dict(question="光催化", papers=papers, targets={"count":2}, checking_pdf=True,
+                        summary=dict(rounds=1, openalex=2, model=3), candidates=15, included=10, busy=False)
+        with patch("app.state", return_value=snapshot) as state:
+            app.Handler.do_GET(handler)
+            state.assert_called_once_with("demo", "session")
+        data = handler.wfile.getvalue()
+        handler.headers_for.assert_called_once_with(200, "text/csv; charset=utf-8", len(data), "search-results.csv")
+        self.assertTrue(data.startswith(b"\xef\xbb\xbf"))
+        self.assertNotIn(b"private-url", data)
+        rows = list(csv.DictReader(io.StringIO(data.decode("utf-8-sig"))))
+        self.assertEqual([r["文献 ID"] for r in rows], ["W2", "W1"])
+        self.assertEqual(rows[0]["标题"], "'" + papers[0]["title"])
+        self.assertEqual(rows[0]["摘要"], papers[0]["abstract"])
+        self.assertEqual(rows[0]["检索来源"], "OpenAlex 语义 + Semantic Scholar")
+        self.assertEqual(rows[0]["检索内容"], "光催化")
+        self.assertEqual(rows[0]["去重候选数"], "15")
+        self.assertEqual(rows[0]["PDF 状态"], "检查中")
+        self.assertEqual(rows[1]["实际下载来源"], "PMC")
+        self.assertTrue(all(None not in r and None not in r.values() for r in rows))
+
+    def test_search_csv_keeps_doi_gaps_errors_and_invalid_entries(self):
+        from batch_export import search_csv
+        dois = ["10.1234/a", "10.1234/b", "10.1234/c"]
+        snapshot = dict(question="\n".join(dois), targets=dict(mode="doi",dois=dois,invalid=["10.1234/"],count=3),
+                        papers=[dict(paper(1,dois[1]),pdf="ready",reason="完全匹配")], checking_pdf=False,
+                        candidates=1, included=1, summary={"doi_errors":{"semantic_scholar":{dois[2]:"超时"}}})
+        rows = list(csv.DictReader(io.StringIO(search_csv(snapshot).decode("utf-8-sig"))))
+        self.assertEqual([r["DOI"] for r in rows], dois + ["10.1234/"])
+        self.assertEqual([r["检索结果"] for r in rows], ["未命中","精确命中","查询未完成","DOI 格式无效"])
+        self.assertEqual(rows[1]["匹配依据"], "完全匹配")
+        self.assertEqual(rows[1]["相关性评分"], "")
+        self.assertEqual(rows[2]["失败原因"], "Semantic Scholar · 超时")
+        self.assertEqual(rows[3]["DOI 链接"], "")
+
+    def test_search_csv_requires_visible_query(self):
+        import app
+        for path in ("/search.csv", "/search.csv?id=other"):
+            handler = MagicMock()
+            handler.path = path
+            handler.scope.return_value = "session"
+            with patch("app.recent_queries",return_value={}), patch("app.Library") as library:
+                app.Handler.do_GET(handler)
+            self.assertEqual(handler.respond.call_args.args[1],400)
+            library.assert_not_called()
+            handler.wfile.write.assert_not_called()
 
     def test_retired_download_requests(self):
         import app

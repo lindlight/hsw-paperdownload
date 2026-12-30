@@ -1,10 +1,16 @@
 import json
+import os
 import re
+import ssl
 import tempfile
+import threading
 import time
+from contextlib import nullcontext
+from dataclasses import dataclass
 from email.utils import parsedate_to_datetime
 from math import ceil
 from pathlib import Path
+from urllib.parse import urlsplit
 
 import pymupdf
 import requests
@@ -45,6 +51,85 @@ class TransportError(TransientError):
     """Connection or transfer failure, distinct from an HTTP error response."""
 
 
+class RateLimited(TransientError):
+    """The remote service explicitly rejected a request with HTTP 429."""
+
+
+class ReadExhausted(ApiError):
+    """Only this group failed after retries. Later independent reads may succeed."""
+
+
+@dataclass
+class _Window:
+    last: float = float("-inf")
+    until: float = 0
+    strikes: int = 0
+    successes: int = 0
+
+
+class RequestPacer:
+    """One set of start times and backoffs for all jobs in the server process."""
+    gaps = {
+        "api.semanticscholar.org": 1.15,
+        "www.ebi.ac.uk": 0.35,
+        "eutils.ncbi.nlm.nih.gov": 0.4,
+        "s3.us-east-1.amazonaws.com": 0.35,
+        "api.openalex.org": 0.25,
+        "model": 0.6,
+    }
+
+    def __init__(self, clock=time.monotonic, sleep=time.sleep):
+        self.clock, self.sleep = clock, sleep
+        self.lock = threading.Lock()
+        self.windows = {}
+        self.last_semantic = float("-inf")
+
+    def check_cooldown(self, host):
+        # Refuse a known long wait before reserving a local API call.
+        with self.lock:
+            window = self.windows.get(host)
+            if window:
+                remaining = window.until - self.clock()
+                if remaining > 60:
+                    raise ApiError(f"{host} 限流等待中，{ceil(remaining)} 秒后可重试")
+
+    def wait(self, host, semantic=False):
+        # Do not reserve future slots. A 429 can extend the wait for queued requests.
+        while True:
+            with self.lock:
+                now = self.clock()
+                window = self.windows.setdefault(host, _Window())
+                gap = self.gaps.get(host, 0.5) * 2 ** window.strikes
+                ready = max(window.until, window.last + gap)
+                if semantic:
+                    ready = max(ready, self.last_semantic + 1.1)
+                if now >= ready:
+                    window.last = now
+                    if semantic:
+                        self.last_semantic = now
+                    return
+                if ready - now > 60:
+                    raise ApiError(f"{host} 限流等待中，{ceil(ready - now)} 秒后可重试")
+            self.sleep(ready - now)
+
+    def received(self, host, code, retry_after):
+        with self.lock:
+            window = self.windows.setdefault(host, _Window())
+            now = self.clock()
+            if code == 429 or (code == 503 and retry_after):
+                window.strikes = min(3, window.strikes + 1)
+                window.successes = 0
+                window.until = max(window.until, now + max(retry_after, 2 ** window.strikes))
+            elif 200 <= code < 300 and window.strikes and now >= window.until:
+                window.successes += 1
+                if window.successes >= 3:
+                    window.strikes -= 1
+                    window.successes = 0
+
+
+pacer = RequestPacer()
+
+
 def retry_after_seconds(value):
     if not value:
         return 0
@@ -56,17 +141,18 @@ def retry_after_seconds(value):
         return 0
 
 
-def retry_read(operation, *, log=None, can_retry=None):
-    """Retry only the failed read, never a model invocation or a whole search."""
+def retry_read(operation, *, log=None, can_retry=None, retry_on=TransientError):
+    """Retry a failed read, or only explicit rate rejections for model calls."""
     delays = (2, 4)
     for attempt in range(len(delays) + 1):
         try:
             return operation()
-        except TransientError as exc:
+        except retry_on as exc:
             if exc.retry_after > 60:
                 raise ApiError(f"{exc}，服务要求等待 {exc.retry_after} 秒，请稍后重试") from None
             if attempt == len(delays):
-                raise ApiError(f"{exc}，已重试 {attempt} 次") from None
+                error = ApiError if isinstance(exc, RateLimited) else ReadExhausted
+                raise error(f"{exc}，已重试 {attempt} 次") from None
             if can_retry and not can_retry():
                 raise ApiError(f"{exc}，本次或今日调用预算已用完") from None
             delay = max(delays[attempt], exc.retry_after)
@@ -83,32 +169,85 @@ class BudgetError(Exception):
     pass
 
 
+def tls_error(service, exc):
+    # Inspect nested urllib3 / OpenSSL errors locally. Never expose URLs or keys.
+    detail = str(exc).lower()
+    if isinstance(exc, ssl.SSLCertVerificationError) or any(s in detail for s in (
+            "certificate", "hostname mismatch", "doesn't match", "unknown ca", "unknown_ca", "self signed")):
+        return ApiError(f"{service} TLS 证书校验失败，请检查代理和证书链")
+    if isinstance(exc, ssl.SSLEOFError) or any(s in detail for s in (
+            "unexpected_eof", "eof occurred", "eoferror", "unexpected eof", "connection reset",
+            "connection aborted", "remote end closed", "tlsv1_alert_internal_error", "broken pipe")):
+        return TransportError(f"{service} TLS 连接中断 (SSLError)")
+    return ApiError(f"{service} TLS 握手失败 (SSLError)，请检查代理及 TLS 配置")
+
+
 def network_error(service, exc):
+    if isinstance(exc, requests.exceptions.SSLError) or "certificate_verify_failed" in str(exc).lower():
+        return tls_error(service, exc)
     transient = isinstance(exc, (requests.Timeout, requests.ConnectionError,
                                  requests.exceptions.ChunkedEncodingError, requests.exceptions.ContentDecodingError))
-    error = TransportError if transient and not isinstance(exc, requests.exceptions.SSLError) else ApiError
+    error = TransportError if transient else ApiError
     message = "连接或读取超时" if isinstance(exc, requests.Timeout) else "连接失败"
     return error(f"{service} {message} ({type(exc).__name__})")
 
 
+_direct_until = {}
+_route_lock = threading.Lock()
+_scholar_lock = threading.Lock()
+_catalogues = {"api.openalex.org", "content.openalex.org", "api.semanticscholar.org",
+               "www.ebi.ac.uk", "eutils.ncbi.nlm.nih.gov", "s3.us-east-1.amazonaws.com"}
+
+
 def request(service, method, url, *, timeout=(10, 120), read_only=False, **kwargs):
+    endpoint = urlsplit(url).hostname
+    # Avoid starting another Scholar request before the previous response can set Retry-After.
+    with _scholar_lock if endpoint == "api.semanticscholar.org" else nullcontext():
+        return _request(service, method, url, endpoint, timeout, read_only, kwargs)
+
+
+def _request(service, method, url, endpoint, timeout, read_only, kwargs):
+    host = "model" if service == "大模型" else endpoint
+    if host == "content.openalex.org":
+        host = "api.openalex.org"
+    pacer.wait(host, semantic="search.semantic" in (kwargs.get("params") or {}))
+    alternate = (os.getenv("LIBRARY_DIRECT_FALLBACK") == "1" and endpoint in _catalogues
+                 and (method == "GET" or read_only) and not kwargs.get("proxies")
+                 and bool(os.getenv("HTTPS_PROXY") or os.getenv("https_proxy")))
+    if alternate:
+        with _route_lock:
+            direct = _direct_until.get(endpoint, 0) > time.monotonic()
+        if direct:
+            kwargs["proxies"] = {"https": "", "http": "", "all": ""}
     try:
         response = requests.request(method, url, timeout=timeout, **kwargs)
     except requests.RequestException as exc:
-        raise network_error(service, exc) from None
-    if response.status_code != 200:
-        code = response.status_code
+        error = network_error(service, exc)
+        if alternate and isinstance(error, TransportError):
+            with _route_lock:
+                _direct_until[endpoint] = 0 if direct else time.monotonic() + 120
+        raise error from None
+    code = response.status_code
+    delay = retry_after_seconds(response.headers.get("Retry-After")) if code in (408, 429, 500, 502, 503, 504) else 0
+    if code == 429 and (service.startswith("OpenAlex") or service == "大模型"):
+        try:
+            body = response.json()
+        except (ValueError, requests.RequestException):
+            body = {}
+        if isinstance(body, dict):
+            error = body.get("error")
+            reason = error.get("code") if isinstance(error, dict) else error
+            if body.get("reason") == "daily_budget" or reason in ("not_enough_credits", "insufficient_quota"):
+                response.close()
+                raise ApiError(f"{service} HTTP 429，可用额度不足")
+    if code == 429 and host == "api.semanticscholar.org":
+        delay = max(delay, 4)
+    pacer.received(host, code, delay)
+    if code != 200:
         with response:
-            if (method == "GET" or read_only) and code in (408, 429, 500, 502, 503, 504):
-                if code == 429 and service.startswith("OpenAlex"):
-                    try:
-                        body = response.json()
-                    except (ValueError, requests.RequestException):
-                        body = {}
-                    if isinstance(body, dict) and (body.get("reason") == "daily_budget"
-                                                  or body.get("error") == "not_enough_credits"):
-                        raise ApiError(f"{service} HTTP 429，可用额度不足")
-                delay = retry_after_seconds(response.headers.get("Retry-After"))
+            if code == 429:
+                raise RateLimited(f"{service} HTTP 429", delay)
+            if (method == "GET" or read_only) and code in (408, 500, 502, 503, 504):
                 raise TransientError(f"{service} HTTP {code}", delay)
             hint = {401: "请检查密钥", 403: "请检查权限或余额", 429: "请求受到限制"}.get(code, "请求未成功")
             raise ApiError(f"{service} HTTP {code}，{hint}")
@@ -156,7 +295,9 @@ def chat(model, system, data, *, retry=False):
         {"role": "system", "content": instruction},
         {"role": "user", "content": "输入数据：\n" + json.dumps(data, ensure_ascii=False) + "\n\n任务：" + task}
     ], **model["extra_body"]}
-    if model.get("structured_output"):
+    strict_plan = (system == PLAN and model["model"] == "qwen4-max"
+                   and urlsplit(model["base_url"]).hostname == "dashscope.aliyuncs.com")
+    if model.get("structured_output", strict_plan):
         body["response_format"] = response_schema(system == PLAN)
     obj = complete_json(model, body, system)
     if system == PLAN:
@@ -181,8 +322,18 @@ def complete_json(model, body, system=None):
         choice = result["choices"][0]
         if choice.get("finish_reason") == "length":
             raise ModelOutputError("模型输出被截断")
-        content = choice["message"]["content"].strip().lstrip("\ufeff")
-        obj = json.loads(re.sub(r"^```\w*\s*|\s*```$", "", content))
+        obj = choice["message"]["content"]
+        if isinstance(obj, list) and obj and all(isinstance(x,dict) and "text" in x for x in obj):
+            obj = "".join(x["text"] for x in obj)
+        if isinstance(obj, str):
+            obj = json.loads(re.sub(r"^```\w*\s*|\s*```$", "", obj.strip().lstrip("\ufeff")))
+        if isinstance(obj, str) and obj.lstrip().startswith(("{", "[")):
+            obj = json.loads(obj)
+        if system == PLAN and isinstance(obj, list) and len(obj) > 1:
+            if all(isinstance(x, dict) for x in obj) and sum(map(len, obj)) == len(set().union(*obj)):
+                obj = {k:v for item in obj for k,v in item.items()}
+        if system == PLAN and isinstance(obj, dict) and isinstance(obj.get("plan"), dict) and len(obj) == 1:
+            obj = obj["plan"]
         if system is None:
             if isinstance(obj, str):
                 obj = {"search": obj}
@@ -205,17 +356,22 @@ def complete_json(model, body, system=None):
 def normalize(work):
     index = work.get("abstract_inverted_index") or {}
     words = sorted((pos, word) for word, positions in index.items() for pos in positions)
-    source = (work.get("primary_location") or {}).get("source") or {}
+    location = work.get("primary_location") or {}
+    source = location.get("source") or {}
     doi = re.sub(r"^(https?://(dx\.)?doi\.org/|doi:\s*)", "", (work.get("doi") or "").strip().lower())
     wid = work["id"].rstrip("/").split("/")[-1]
     if not re.fullmatch(r"W\d+", wid):
         raise ApiError("OpenAlex 记录编号格式异常")
-    return dict(id=wid, doi=doi, title=work.get("title") or wid,
+    paper = dict(id=wid, doi=doi, title=work.get("title") or wid,
                 year=work.get("publication_year"), date=work.get("publication_date"),
                 journal=source.get("display_name") or "",
                 authors=[(item.get("author") or {}).get("display_name") or "" for item in work.get("authorships") or []],
                 abstract=" ".join(word for _, word in words),
                 available=bool((work.get("has_content") or {}).get("pdf")))
+    url = location.get("pdf_url")
+    if location.get("is_oa") is True and isinstance(url, str) and url.startswith("https://"):
+        paper["oa_pdf_url"] = url
+    return paper
 
 
 def works(params):

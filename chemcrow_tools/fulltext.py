@@ -1,6 +1,5 @@
 """Probe free PDF sources and download full files only on explicit selection."""
 import re
-from urllib.parse import quote
 from xml.etree import ElementTree as ET
 
 import providers
@@ -21,7 +20,8 @@ def preprint(p):
 
 
 def discoverable(p):
-    return any(p.get(k) for k in ("pmcid", "pmid", "doi")) or bool(p.get("s2_id") and sources.s2_key())
+    return any(p.get(k) for k in ("pmcid", "pmid", "doi", "s2_pdf", "pdf_hint_url", "epmc_links",
+                                  "oa_pdf_url")) or bool(p.get("s2_id") and sources.s2_key())
 
 
 def epmc_lookup(doi, *, timeout=PMC_TIMEOUT):
@@ -38,7 +38,6 @@ def epmc_lookup(doi, *, timeout=PMC_TIMEOUT):
 def pubmed_links(pmid, *, timeout=(10, 30)):
     if not re.fullmatch(r"\d{1,12}", pmid):
         return []
-    sources.pause("ncbi", 0.4)
     with providers.request("PubMed", "GET", ELINK, allow_redirects=False, timeout=timeout,
                            params=dict(dbfrom="pubmed", id=pmid, cmd="llinks", retmode="xml")) as response:
         root = ET.fromstring(response.content)
@@ -64,13 +63,49 @@ def rxiv_url(server, doi, *, timeout=(10, 30)):
     return ""
 
 
-def semantic_links(p):
-    ref = p.get("s2_id") or ("DOI:" + p["doi"] if p.get("doi") else "PMID:" + p["pmid"])
-    obj = sources.s2_get("/" + quote(ref, safe=":/"), {"fields": "openAccessPdf,externalIds"})
-    external = obj.get("externalIds") or {}
-    if p.get("doi") and external.get("DOI") and sources.doi(external["DOI"]) != p["doi"]:
-        return {}
-    return obj
+def scholar_ref(p):
+    if p.get("doi"):
+        return "DOI:" + p["doi"]
+    if p.get("s2_id"):
+        return p["s2_id"]
+    if p.get("pmid"):
+        return "PMID:" + p["pmid"]
+
+
+def semantic_links(refs, **opts):
+    """Resolve only missing links, with exact identifier checks before caching."""
+    response = providers.request("Semantic Scholar", "POST", sources.S2 + "/batch",
+                                 params={"fields": "openAccessPdf,externalIds"}, json={"ids": refs},
+                                 headers={"x-api-key": sources.s2_key()}, timeout=(30, 30),
+                                 allow_redirects=False, read_only=True, **opts)
+    rows = providers.parse(response)
+    if not isinstance(rows, list) or len(rows) != len(refs):
+        raise ApiError("Semantic Scholar 全文链接批次格式异常")
+    links = {}
+    for ref, row in zip(refs, rows):
+        if row is None:
+            links[ref] = {}
+            continue
+        if not isinstance(row, dict) or not isinstance(row.get("externalIds") or {}, dict):
+            continue
+        ids = row.get("externalIds") or {}
+        if ref.startswith("DOI:"):
+            match = sources.doi(ids.get("DOI")) == ref[4:]
+        elif ref.startswith("PMID:"):
+            match = str(ids.get("PubMed")) == ref[5:]
+        else:
+            match = row.get("paperId") == ref
+        if not match:
+            continue
+        info = {}
+        pdf = row.get("openAccessPdf")
+        if isinstance(pdf, dict) and isinstance(pdf.get("url"), str):
+            info["s2_pdf"] = pdf["url"].strip()
+        pmc = str(ids.get("PubMedCentral") or "").removeprefix("PMC")
+        if pmc.isdigit():
+            info["pmcid"] = "PMC" + pmc
+        links[ref] = info
+    return links
 
 
 class Resolver:
@@ -153,29 +188,21 @@ class Resolver:
                 origin = self.pdf("PubMed · 开放全文", url)
                 if origin:
                     return origin
-        return self.scholar(p, pmid)
 
-    def scholar(self, p, pmid):
-        if sources.s2_key() and (p.get("s2_id") or p.get("doi") or pmid):
-            data = self.lookup("Semantic Scholar", lambda: semantic_links(dict(p, pmid=pmid))) or {}
-            refs = data.get("externalIds") or {}
-            pmc = str(refs.get("PubMedCentral") or "").removeprefix("PMC")
-            if pmc.isdigit():
-                origin = self.pmc("PMC" + pmc)
-                if origin:
-                    return origin
-            link = (data.get("openAccessPdf") or {}).get("url")
-            origin = self.pdf("Semantic Scholar · 开放全文", link)
+    def known(self, p):
+        for label, url in ((p.get("pdf_hint") or "开放全文", p.get("pdf_hint_url")),
+                           ("Semantic Scholar · 开放全文", p.get("s2_pdf"))):
+            origin = self.pdf(label, url)
             if origin:
                 return origin
-
-    def download(self, p, target, openalex):
-        self.target = target
-        if p.get("pdf_hint_url"):
-            origin = self.pdf(p["pdf_hint"], p["pdf_hint_url"])
+        for url in p.get("epmc_links", []):
+            origin = self.pdf("Europe PMC", url)
             if origin:
                 return origin
-        origin = self.pmc(p.get("pmcid"))
+        return self.pdf("OpenAlex · 开放链接", p.get("oa_pdf_url")) or self.pmc(p.get("pmcid"))
+
+    def free(self, p):
+        origin = self.known(p)
         if origin:
             return origin
         for resolve in (self.native, self.discover):
@@ -185,6 +212,12 @@ class Resolver:
                     return origin
             except (KeyError, ValueError, TypeError, AttributeError):
                 self.errors.append("全文链接格式异常")
+
+    def download(self, p, openalex):
+        # Only newly supplied links can run here. visited/tried_pmc span both phases.
+        origin = self.known(p)
+        if origin:
+            return origin
         # Both DOI resolution and PDF retrieval consume OpenAlex budget.
         can_lookup = p.get("doi") and not p.get("openalex_id") and not p["id"].startswith("W")
         if p.get("available") or can_lookup:
@@ -228,12 +261,5 @@ class Availability(Resolver):
             return None
         return dict(pdf_hint=name, pdf_hint_url=url)
 
-    def scholar(self, p, pmid):
-        # Older cached records predate openAccessPdf in the search response.
-        if "s2_pdf" not in p:
-            return super().scholar(p, pmid)
-
     def check(self, p):
-        return (self.pmc(p.get("pmcid")) or self.native(p)
-                or self.pdf("Semantic Scholar · 开放全文", p.get("s2_pdf"))
-                or self.discover(p))
+        return self.free(p)

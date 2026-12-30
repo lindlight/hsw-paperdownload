@@ -72,6 +72,13 @@ def normalize(row, *, exact=False):
                     preprint=source == "PPR" or any("preprint" in t.lower() for t in types))
     if result and pmcid:
         result["id"] = pmcid
+    if result:
+        links = (row.get("fullTextUrlList") or {}).get("fullTextUrl") or []
+        urls = [item["url"] for item in links if isinstance(item, dict)
+                and item.get("availabilityCode") in ("OA", "F") and item.get("documentStyle") == "pdf"
+                and isinstance(item.get("url"), str) and item["url"].startswith("https://")]
+        if urls:
+            result["epmc_links"] = list(dict.fromkeys(urls))
     return result
 
 

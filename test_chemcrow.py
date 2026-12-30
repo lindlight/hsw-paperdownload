@@ -10,6 +10,7 @@ from unittest.mock import MagicMock, call, patch
 
 import pymupdf
 import requests
+import providers
 
 import chemcrow_tools as cc
 from chemcrow_tools import sources, public_pdf, fulltext, doi_lookup
@@ -38,12 +39,175 @@ def screen(model, prompt, data):
 
 
 class Joint(unittest.TestCase):
-    def test_download_while_web_pdf_probe_is_pending(self):
+    def test_title_markup_and_escaped_tags(self):
+        for title in ("Mn<sup>2+</sup>", "Mn&lt;sup&gt;2+&lt;/sup&gt;",
+                      "Mn&amp;lt;sup&amp;gt;2+&amp;lt;/sup&amp;gt;"):
+            record = cc.normalize(row(1, title=title))
+            self.assertEqual(record["title"], "Mn²⁺")
+            self.assertEqual(record["title_parts"], [("Mn", []), ("2+", ["sup"])])
+
+    def test_title_formatting_is_text_only_outside_supported_styles(self):
+        from chemcrow_tools.titles import title_fields
+        text = ('<jats:italic>in situ</jats:italic> ZnSO<sub data-test="ignored">4</sub> '
+                '&amp; 0<x<1, p &gt; 0.5<script>hidden</script><img src="untrusted">')
+        fields = title_fields(text)
+        self.assertEqual(fields["title"], "in situ ZnSO₄ & 0<x<1, p > 0.5")
+        self.assertIn(("in situ", ["i"]), fields["title_parts"])
+        self.assertIn(("4", ["sub"]), fields["title_parts"])
+        self.assertNotIn("untrusted", str(fields))
+        self.assertEqual(title_fields("1 < 2 & 3 > 2"), {"title":"1 < 2 & 3 > 2"})
+        self.assertEqual(title_fields("<b>x</b><y and z>0")["title"], "x<y and z>0")
+
+    def test_legacy_titles_formatted_without_rewriting_database(self):
+        self.lib.ingest(paper(1), {"route":"keyword"})
+        self.lib.decide("W1", "include")
+        raw = "H<sub>2</sub>O"
+        with self.lib.db:
+            self.lib.db.execute("UPDATE records SET paper=json_set(paper,'$.title',?)", (raw,))
+        self.assertEqual(self.lib.results()[0]["title"], "H₂O")
+        self.assertEqual(self.lib.records()[0]["title"], raw)
+
+    @patch.dict(os.environ, LIBRARY_DIRECT_FALLBACK="1", HTTPS_PROXY="http://proxy.test:7897")
+    def test_tls_eof_retries_direct_without_disabling_verification(self):
+        with patch.object(providers, "_direct_until", {}), patch("providers.time.sleep"), \
+             patch("providers.key", return_value="offline"), patch("requests.request", side_effect=[
+                 requests.exceptions.SSLError("UNEXPECTED_EOF_WHILE_READING: EOF occurred"),
+                 response(body={"results":[]}), response(body={"resultList":{"result":[]}})]) as http:
+            self.lib.openalex_read(providers.works, {"search":"battery"})
+            doi_lookup.europe(["10.1234/a"])
+            first, second, other = http.call_args_list
+            self.assertNotIn("proxies", first.kwargs)
+            self.assertEqual(second.kwargs["proxies"]["https"], "")
+            self.assertNotIn("proxies", other.kwargs)
+            self.assertTrue(all(c.kwargs.get("verify", True) for c in http.call_args_list))
+            self.assertEqual(self.lib.used(), 2)
+
+    @patch.dict(os.environ, LIBRARY_DIRECT_FALLBACK="1", HTTPS_PROXY="http://proxy.test:7897")
+    def test_tls_cert_failure_is_final_and_never_changes_routes(self):
+        with patch.object(providers, "_direct_until", {}) as paths, patch("providers.time.sleep") as sleep, \
+             patch("requests.request",side_effect=requests.exceptions.SSLError("CERTIFICATE_VERIFY_FAILED https://x/?api_key=secret")) as http:
+            with self.assertRaisesRegex(ApiError, "证书") as caught:
+                self.lib.network.read("Europe PMC", lambda **opts:doi_lookup.europe(["10.1234/a"], **opts))
+            self.assertNotIn("secret", str(caught.exception))
+            self.assertEqual(paths, {})
+            http.assert_called_once()
+            sleep.assert_not_called()
+
+    def test_doi_middle_batch_interrupted_later_batches_still_processed(self):
+        ids = [f"10.1000/test{i}" for i in range(52)]
+        self.lib.research["question"] = "\n".join(ids)
+        self.lib.chem["enabled"] = False
+        def works(params):
+            group = params["filter"].removeprefix("doi:").replace("https://doi.org/", "").split("|")
+            if group == ids[20:40]:
+                raise providers.TransportError("TLS interruption")
+            return [paper(ids.index(doi)+1, doi) for doi in group]
+        with patch("providers.works", side_effect=works), patch("providers.time.sleep"):
+            self.lib.run("ask")
+        self.assertEqual([p["doi"] for p in self.lib.results()], ids[:20]+ids[40:])
+        self.assertEqual(list(self.lib.counts["doi_errors"]["openalex_doi"]), ids[20:40])
+        self.assertEqual(self.lib.used(), 5)
+
+    @patch.dict(os.environ, SEMANTIC_SCHOLAR_API_KEY="offline")
+    def test_background_reuses_exact_checks_and_batches_remaining_links(self):
+        papers = [dict(paper(i, f"10.1000/test{i}"), available=False) for i in range(52)]
+        self.lib.scholar_checked.update(p["doi"] for p in papers[:26])
+        with patch.object(fulltext, "semantic_links", return_value={}) as fetch, \
+             patch.object(fulltext, "epmc_lookup", return_value={}):
+            self.lib.prepare_scholar_links(papers, None)
+            self.assertEqual([len(c.args[0]) for c in fetch.call_args_list], [20,6])
+            for p in papers:
+                fulltext.Availability(1).check(p)
+            self.assertEqual(fetch.call_count, 2)
+
+    @patch.dict(os.environ, SEMANTIC_SCHOLAR_API_KEY="offline")
+    def test_legacy_empty_link_expires_and_only_refreshes_once(self):
+        self.lib.ingest(dict(paper(1,"10.1234/legacy"),s2_pdf=""), {"route":"local"})
+        self.lib.decide("W1","include")
+        with patch.object(fulltext,"semantic_links",return_value={"DOI:10.1234/legacy":{}}) as lookup:
+            with patch("library.today",return_value="2026-01-01"):
+                self.lib.prepare_scholar_links(self.lib.results(), None)
+                self.lib.prepare_scholar_links(self.lib.results(), None)
+                lookup.assert_not_called()
+            with patch("library.today",return_value="2026-01-02"):
+                self.lib.prepare_scholar_links(self.lib.results(), None)
+                self.lib.prepare_scholar_links(self.lib.results(), None)
+                lookup.assert_called_once_with(["DOI:10.1234/legacy"])
+
+    def test_queued_lookup_rechecks_cooldown_and_recovers(self):
+        host = "api.semanticscholar.org"
+        waiting, resume = threading.Event(), threading.Event()
+        advance = self.pacer.sleep
+
+        def wait(seconds):
+            waiting.set()
+            self.assertTrue(resume.wait(4))
+            advance(seconds)
+
+        self.pacer.sleep = wait
+        self.pacer.wait(host)
+        with ThreadPoolExecutor(1) as pool:
+            queued = pool.submit(self.pacer.wait, host)
+            try:
+                self.assertTrue(waiting.wait(3))
+                self.pacer.received(host, 429, 9)
+                self.pacer.wait("www.ebi.ac.uk")
+                self.assertEqual(self.now, 0)
+            finally:
+                resume.set()
+            queued.result(timeout=4)
+        self.assertAlmostEqual(self.now, 9)
+        for gap in (2.30, 2.30, 1.15):
+            before = self.now
+            self.pacer.received(host, 200, 0)
+            self.pacer.wait(host)
+            self.assertAlmostEqual(self.now - before, gap)
+
+    @patch.dict(os.environ, SEMANTIC_SCHOLAR_API_KEY="offline")
+    def test_doi_and_pdf_share_scholar_cooldown(self):
+        with patch("requests.request", side_effect=[response(429, **{"Retry-After":"10"}),
+                                                     response(body=[None])]) as http:
+            with self.assertRaises(providers.RateLimited):
+                doi_lookup.scholar(["10.1234/abc"])
+            fulltext.semantic_links(["DOI:10.1234/abc"])
+            self.assertEqual(http.call_count, 2)
+            self.assertEqual(self.now, 10)
+
+    def test_openalex_download_and_search_share_limit(self):
+        with patch("requests.request", return_value=response(body={})) as http:
+            for kind in ("search.semantic", "search", "search.semantic"):
+                providers.request("OpenAlex", "GET", "https://api.openalex.org/works", params={kind: "x"})
+            self.assertAlmostEqual(self.now, 1.1)
+            providers.request("OpenAlex PDF", "GET", "https://content.openalex.org/file.pdf")
+            self.assertAlmostEqual(self.now, 1.35)
+            http.return_value = response(429, **{"Retry-After":"300"})
+            with self.assertRaises(providers.RateLimited):
+                providers.request("OpenAlex", "GET", "https://api.openalex.org/works")
+            with self.assertRaisesRegex(ApiError, "300"):
+                providers.request("OpenAlex PDF", "GET", "https://content.openalex.org/file.pdf")
+            with self.assertRaisesRegex(ApiError, "300"):
+                self.lib.openalex_read(providers.works, {"search": "test"})
+            self.assertEqual(self.lib.used(), 0)
+            self.assertEqual(http.call_count, 5)
+
+    def test_model_retries_only_explicit_rate_rejection(self):
+        reply = response(body={"choices":[{"message":{"content":'{"search":"energy storage"}'}}]})
+        with patch("providers.key",return_value="offline"), patch("providers.time.sleep", side_effect=self.pacer.sleep), \
+             patch("requests.request",side_effect=[response(429, **{"Retry-After":"6"}), reply, requests.ReadTimeout()]) as http:
+            self.assertEqual(self.lib.literature_query({}), "energy storage")
+            self.assertEqual(self.now, 6)
+            self.assertEqual(self.lib.counts["model"], 2)
+            with self.assertRaises(providers.TransportError):
+                self.lib.model_result(providers.PLAN, {})
+            self.assertEqual(http.call_count, 3)
+
+    def test_only_confirmed_files_selectable_during_web_probe(self):
         import app
         from functools import partial
 
-        self.lib.research["question"] = "10.1000/test"
-        p = dict(paper(1, "10.1000/test"), id="L1", available=False, s2_id="a"*40)
+        self.lib.research["question"] = "10.1000/test,10.1000/ready"
+        p = dict(paper(1, "10.1000/test"), id="L1", available=False)
+        ready = dict(paper(2, "10.1000/ready"), id="PMC2", available=False, pmc_pdf=True, pmcid="PMC2")
         started, resume = threading.Event(), threading.Event()
 
         def probe(item):
@@ -53,7 +217,7 @@ class Joint(unittest.TestCase):
 
         with patch.object(app, "DATA", self.root), patch.object(app, "Library", partial(Library, root=self.root)), \
              patch.object(app, "job", {"id":"demo", "action":"ask"}), patch.object(app, "guard", threading.Lock()), \
-             patch.object(doi_lookup, "europe", return_value=[p]), patch.object(fulltext.Availability, "check", side_effect=probe):
+             patch.object(doi_lookup, "europe", return_value=[p,ready]), patch.object(fulltext.Availability, "check", side_effect=probe):
             app.guard.acquire()
             worker = threading.Thread(target=app.background, args=("ask", self.cfg, None))
             worker.start()
@@ -62,14 +226,17 @@ class Joint(unittest.TestCase):
                 self.assertFalse(app.guard.locked())
                 self.assertIn("demo", app.checks)
                 self.assertEqual(self.lib.results()[0]["pdf"], "lookup")
+                with self.assertRaises(ValueError):
+                    self.lib.check_selection(["L1", "PMC2"])
                 with patch.object(self.lib, "fetch_file", side_effect=lambda p, path: path.write_bytes(b"test") and "Cached"):
-                    self.lib.run("download", ["L1"])
+                    self.lib.run("download", ["PMC2"])
             finally:
                 resume.set()
                 worker.join(7)
             self.assertFalse(worker.is_alive())
             self.assertNotIn("demo", app.checks)
-            self.assertEqual(self.lib.results()[0]["pdf"], "saved")
+            self.assertEqual([item["pdf"] for item in self.lib.results()], ["ready", "saved"])
+            self.assertEqual(self.lib.check_selection(["L1", "PMC2"]), ["L1"])
             self.assertIn("pdf_checked", self.lib.get("summary"))
 
     def test_parallel_screen_keeps_successful_batch(self):
@@ -93,10 +260,11 @@ class Joint(unittest.TestCase):
             self.lib.screen()
         model.assert_called_once()
 
+    @patch.dict(os.environ, SEMANTIC_SCHOLAR_API_KEY="")
     def test_parallel_download_keeps_each_doi_and_failure(self):
         self.lib.limits.update(openalex_per_run="auto", openalex_per_day="auto")
         for n in range(1, 4):
-            p = dict(paper(n, f"10.1234/test{n}"), id=f"L{n}", available=False)
+            p = dict(paper(n, f"10.1234/test{n}"), id=f"L{n}", available=False, pmcid=f"PMC{n}", pmc_pdf=True)
             self.lib.ingest(p, {})
             self.lib.decide(p["id"], "include")
         barrier = threading.Barrier(3, timeout=4)
@@ -111,7 +279,8 @@ class Joint(unittest.TestCase):
                 raise ApiError("failed")
             path.write_bytes(wid.encode())
 
-        with patch.object(fulltext.Resolver, "discover", return_value=None), \
+        with patch.object(fulltext.Resolver, "pmc", return_value=None), \
+             patch.object(fulltext.Resolver, "discover", return_value=None), \
              patch("providers.works", side_effect=works), patch("providers.download", side_effect=download):
             self.lib.run("download", ["L3", "L2", "L1"])
         self.assertEqual(self.lib.counts["openalex"], 6)
@@ -125,6 +294,11 @@ class Joint(unittest.TestCase):
                 self.assertEqual(self.lib.file_path(p["id"]).read_bytes(), p["openalex_id"].encode())
 
     def setUp(self):
+        self.now = 0
+        def advance(seconds):
+            self.now += seconds
+        self.pacer = providers.RequestPacer(lambda: self.now, advance)
+        self.enterContext(patch("providers.pacer", self.pacer))
         self.enterContext(patch("requests.request", side_effect=AssertionError("network")))
         self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
         self.cfg = config()
@@ -166,7 +340,7 @@ class Joint(unittest.TestCase):
             return s2 if method.upper() == "POST" else pmc
 
         with patch("providers.key", return_value="offline"), patch("providers.chat") as chat, \
-             patch.object(sources,"pause"), patch("requests.request",side_effect=respond) as req, \
+             patch("requests.request",side_effect=respond) as req, \
              patch.object(public_pdf,"fetch") as probe:
             self.lib.run("ask")
             probe.assert_called_once_with("https://example.org/s2.pdf",None,self.lib.limits["pdf_mb"],probe=True)
@@ -195,7 +369,8 @@ class Joint(unittest.TestCase):
         self.assertEqual(self.lib.results()[2]["pdf_source"], "ChemCrow · PMC")
         self.assertEqual(self.lib.counts["openalex"],1)
 
-    def test_scholar_pdf_free_or_batch_openalex_only_for_unconfirmed(self):
+    @patch.dict(os.environ, SEMANTIC_SCHOLAR_API_KEY="offline")
+    def test_all_sources_free_or_batch_openalex_only_for_unconfirmed(self):
         for n in range(1,6):
             p = dict(paper(n, f"10.1234/test{n}"),id=f"L{n}",available=False,
                      s2_id=str(n)*40, s2_pdf="")
@@ -207,6 +382,7 @@ class Joint(unittest.TestCase):
                 p["s2_pdf"]="https://example.org/paywall"
             if n == 5:
                 p.pop("s2_id")
+                p.pop("s2_pdf")
             self.lib.ingest(p,{"route":"semantic_scholar" if n != 5 else "europepmc"})
             self.lib.decide(p["id"],"include",score=95-n)
         self.lib.put("targets",{"count":5})
@@ -216,17 +392,19 @@ class Joint(unittest.TestCase):
             if url.endswith("paywall"):
                 raise ApiError("not a PDF")
         with patch.object(cc.LitSearch,"archive_pdf",return_value=("pdf",{})) as listing, \
+             patch.object(fulltext,"semantic_links",return_value={}) as links, \
              patch.object(fulltext,"epmc_lookup",return_value={}), \
              patch.object(fulltext,"pubmed_links",return_value=["https://example.org/free.pdf"]), \
              patch.object(public_pdf,"fetch",side_effect=header), \
              patch("providers.works",return_value=[paper(3,"10.1234/test3"),dict(paper(4,"10.1234/test4"),available=False)]) as oa, \
              patch("providers.download") as download:
-            self.lib.check_scholar_pdfs()
+            self.lib.check_pdfs()
+            links.assert_called_once_with(["DOI:10.1234/test5"])
             listing.assert_called_once_with("PMC1",probe=True)
             download.assert_not_called()
             oa.assert_called_once()
             self.assertEqual(oa.call_args.args[0]["filter"],
-                "doi:https://doi.org/10.1234/test3|https://doi.org/10.1234/test4")
+                "doi:https://doi.org/10.1234/test3|https://doi.org/10.1234/test4|https://doi.org/10.1234/test5")
         rows=self.lib.results()
         self.assertEqual([p["pdf"] for p in rows],["ready","ready","ready","lookup","lookup"])
         self.assertEqual([p.get("pdf_hint") for p in rows[:3]],["PMC","PubMed · 开放全文","OpenAlex"])
@@ -241,6 +419,7 @@ class Joint(unittest.TestCase):
             discover.assert_not_called()
         self.assertEqual(self.lib.results()[1]["pdf_source"],"PubMed · 开放全文")
 
+    @patch.dict(os.environ, SEMANTIC_SCHOLAR_API_KEY="offline")
     def test_scholar_pdf_checks_only_final_results_and_preserves_them_on_error(self):
         self.lib.put("targets",{"count":1})
         for n in (1,2):
@@ -248,8 +427,9 @@ class Joint(unittest.TestCase):
             self.lib.ingest(p,{"route":"semantic_scholar"})
             self.lib.decide(p["id"],"include",score=99-n)
         with patch.object(fulltext.Availability,"check",side_effect=ApiError("timeout")) as probe, \
+             patch.object(fulltext,"semantic_links",side_effect=ApiError("timeout")), \
              patch("providers.works",side_effect=ApiError("timeout")):
-            self.lib.check_scholar_pdfs()
+            self.lib.check_pdfs()
             probe.assert_called_once()
             self.assertEqual(probe.call_args.args[0]["id"],"L1")
         self.assertEqual(self.lib.results()[0]["pdf"],"lookup")
@@ -298,6 +478,7 @@ class Joint(unittest.TestCase):
             old.ingest(paper(1,"10.1234/local"), {"route":"semantic"})
             old.decide("W1","include",score=98)
             with patch("providers.download",side_effect=lambda wid,path,mb:path.write_bytes(b"cached")), \
+                 patch.object(fulltext,"semantic_links",return_value={"DOI:10.1234/local":{}}), \
                  patch.object(fulltext.Resolver,"discover",return_value=None):
                 old.run("download",["W1"])
         self.cfg["doi_cache_names"] = [old_name]
@@ -305,7 +486,7 @@ class Joint(unittest.TestCase):
         self.lib.research["question"] = "10.1234/free,https://doi.org/10.1234/LOCAL"
         with patch.object(doi_lookup,"europe",return_value=[cc.normalize(row(2,doi="10.1234/free",hasPDF="N"))]) as europe, \
              patch.object(doi_lookup,"scholar",return_value=[]) as scholar, patch("providers.works") as oa:
-            self.lib.run("ask")
+            self.lib.run("ask", defer_pdf=True)
             europe.assert_called_once_with(["10.1234/free"])
             scholar.assert_called_once_with(["10.1234/free"])
             oa.assert_not_called()
@@ -317,7 +498,7 @@ class Joint(unittest.TestCase):
         self.assertEqual(self.lib.counts["doi_cache_hits"],1)
         self.assertEqual(self.lib.counts["doi_fallback"],0)
         with Library(self.cfg,self.root,log=lambda _:None) as again, patch.object(doi_lookup,"lookup") as online:
-            again.run("ask")
+            again.run("ask", defer_pdf=True)
             online.assert_not_called()
             self.assertEqual(again.counts["doi_cache_hits"],2)
 
@@ -337,13 +518,13 @@ class Joint(unittest.TestCase):
     def test_doi_retry_read_only_post_and_no_wrong_hit(self):
         self.lib.research["question"]="10.1234/abc"
         self.lib.chem["sources"]=["semantic_scholar"]
-        with patch("providers.works",return_value=[]), patch.object(sources,"pause"), \
+        with patch("providers.works",return_value=[]), \
              patch("providers.time.sleep") as wait, patch("requests.request",side_effect=[
                  response(429),response(body=[dict(paperId="a"*40,title="Wrong",externalIds={"DOI":"10.1234/x"})])
              ]) as req:
             self.lib.run("ask")
             self.assertEqual(req.call_count,2)
-            wait.assert_called_once_with(2)
+            wait.assert_called_once_with(4)
         self.assertEqual(self.lib.results(),[])
         self.assertEqual(self.lib.totals(),(0,0,0))
         self.assertEqual(self.lib.retryable(),[])
@@ -489,6 +670,7 @@ class Joint(unittest.TestCase):
             dl.assert_called_once()
         self.assertEqual(self.lib.counts["openalex"], 0)
 
+    @patch.dict(os.environ, SEMANTIC_SCHOLAR_API_KEY="")
     def test_reverse_merge_pdf_fallback(self):
         with self.lib.db:
             self.lib.ingest(cc.normalize(row(1)), {"route":"chemcrow"})
@@ -584,7 +766,14 @@ class Joint(unittest.TestCase):
         self.assertEqual(len(self.lib.results()), 2)
         self.assertTrue(all(r["pdf"] == "lookup" for r in self.lib.results()))
         selected = rows[0]["id"]
-        self.assertEqual(self.lib.check_selection([selected]), [selected])
+        with self.assertRaises(ValueError):
+            self.lib.check_selection([selected])
+        with patch.object(self.lib, "fetch_file") as download:
+            self.lib.download()
+            download.assert_not_called()
+        from batch_export import Batch
+        with self.assertRaises(ValueError):
+            Batch(self.lib, [selected])
         self.assertEqual(self.lib.used(), 0)
 
     @patch.dict(os.environ, SEMANTIC_SCHOLAR_API_KEY="  ")
@@ -621,8 +810,11 @@ class Joint(unittest.TestCase):
         with patch("chemcrow_tools.scholar2result_llm", return_value="battery") as model, \
              patch("chemcrow_tools.paper_search", return_value=([cc.normalize(row(2)),cc.normalize(row(1))],"")), \
              patch.object(sources, "page", side_effect=get), patch("providers.chat", side_effect=screen), \
-             patch("providers.works", side_effect=[[paper(1)], ApiError("HTTP 429")]) as oa:
+             patch("providers.works", side_effect=[[paper(1)], ApiError("HTTP 429")]) as oa, \
+             patch.object(fulltext.Availability, "check", return_value={"pdf_hint":"PMC"}) as probe:
             self.lib.run("ask")
+        probe.assert_called_once()
+        self.assertEqual(probe.call_args.args[0]["id"], "L3")
         model.assert_called_once()
         self.assertEqual(oa.call_count, 2)
         self.assertIn(("semantic_scholar", "battery", 2), seen)
@@ -637,23 +829,145 @@ class Joint(unittest.TestCase):
     def test_source_normalization_and_year_filters(self):
         s2 = response(body={"data":[dict(paperId="a"*40, title="title", year=2023, abstract=ABSTRACT,
                      externalIds={"DOI":"10.1234/TEST", "PubMed":"322"})], "next":4})
-        with patch("requests.request", return_value=s2) as req, patch.object(sources, "pause"):
+        with patch("requests.request", return_value=s2) as req:
             rows, nxt = sources.page("semantic_scholar", "battery", 1, 0, (2020,2025), None)
             self.assertEqual((rows[0]["doi"],nxt), ("10.1234/test",4))
             self.assertIn("2020", str(req.call_args.kwargs["params"]))
             self.assertEqual(req.call_args.kwargs["headers"]["x-api-key"], "offline")
 
+    @patch.dict(os.environ, SEMANTIC_SCHOLAR_API_KEY="offline")
     def test_selected_doi_pdf_mapping(self):
         r = cc.normalize(row(8, pmcid="", hasPDF="N"))
         with self.lib.db:
             self.lib.ingest(r, {"route":"chemcrow"})
         self.lib.decide(r["id"], "include")
         with patch.object(fulltext.Resolver, "discover", return_value=None), \
+             patch.object(fulltext, "semantic_links", return_value={"DOI:"+r["doi"]: {}}) as lookup, \
              patch("providers.works", return_value=[paper(8)]), patch("providers.download") as dl:
+            self.lib.check_pdfs()
             self.lib.run("download",[r["id"]])
+            lookup.assert_called_once()
             self.assertEqual(dl.call_args.args[0],"W8")
         self.assertEqual(self.lib.results()[0]["openalex_id"], "W8")
         self.assertEqual(self.lib.used(),2)
+
+    def test_topic_only_openalex_checks_free_sources_without_repeat_openalex(self):
+        self.lib.chem["enabled"] = False
+        self.lib.put(self.lib.plan_key, dict(PLAN, count=2))
+        items = [dict(paper(n, f"10.1234/{n}"), available=False) for n in (1, 2)]
+        def epmc(doi, **opts):
+            return {"pmcid": "PMC99"} if doi.endswith("/1") else {}
+
+        with patch("providers.works", side_effect=[[items[0]], [items[1]]]) as oa, \
+             patch("providers.chat", side_effect=screen), patch.object(fulltext, "epmc_lookup", side_effect=epmc) as lookup, \
+             patch.object(cc.LitSearch, "archive_pdf", return_value=("pdf", {})), \
+             patch.object(doi_lookup, "scholar", return_value=[]), patch.object(fulltext, "semantic_links", return_value={}):
+            self.lib.run("ask")
+        self.assertEqual(oa.call_count, 2)
+        self.assertEqual(lookup.call_count, 2)
+        self.assertEqual(self.lib.counts["pdf_checked"], 2)
+        self.assertEqual(self.lib.counts["pdf_oa_requests"], 0)
+        self.assertEqual(self.lib.results()[0]["pdf_hint"], "PMC")
+        self.assertEqual(self.lib.check_selection(["W1"]), ["W1"])
+        with self.assertRaises(ValueError):
+            self.lib.download(["W1", "W2"])
+
+    def test_exact_local_and_openalex_only_check_free_links(self):
+        self.lib.research["question"] = "10.1234/1,10.1234/2"
+        self.lib.ingest(dict(paper(1, "10.1234/1"), available=False), {"route":"local"})
+        self.lib.decide("W1", "include")
+        with patch.object(doi_lookup, "europe", return_value=[]), patch.object(doi_lookup,"scholar",return_value=[]), \
+             patch("providers.works", return_value=[dict(paper(2,"10.1234/2"),available=False)]) as oa, \
+             patch.object(fulltext.Availability, "check", return_value={"pdf_hint":"PubMed"}) as probe:
+            self.lib.run("ask")
+        self.assertEqual(self.lib.counts["doi_cache_hits"], 1)
+        self.assertEqual(probe.call_count, 2)
+        oa.assert_called_once()
+        self.assertEqual(self.lib.check_selection(["W1", "W2"]), ["W1", "W2"])
+
+    @patch.dict(os.environ, SEMANTIC_SCHOLAR_API_KEY="")
+    def test_known_links_work_without_api_key_and_before_other_lookups(self):
+        url = "https://example.org/full.pdf"
+        epmc = cc.normalize(row(5, fullTextUrlList={"fullTextUrl":[
+            dict(availabilityCode="OA", documentStyle="pdf", url=url),
+            dict(availabilityCode="SUB", documentStyle="pdf", url="https://example.org/paid")]}))
+        oa = providers.normalize(dict(id="W8", primary_location=dict(is_oa=True, pdf_url=url)))
+        self.assertEqual(epmc["epmc_links"], [url])
+        with patch.object(fulltext.Resolver, "discover") as discover, patch.object(public_pdf,"fetch") as get:
+            for p in (dict(paper(1), s2_pdf=url, pmcid="PMC1"), epmc, oa):
+                self.assertEqual(fulltext.Availability(1).check(p)["pdf_hint_url"], url)
+                self.lib.fetch_file(p, self.root/"test.pdf")
+            self.assertEqual([c.args[0] for c in get.call_args_list], [url]*6)
+            discover.assert_not_called()
+
+    @patch.dict(os.environ, SEMANTIC_SCHOLAR_API_KEY="offline")
+    def test_batch_download_only_supplements_missing_and_persists_results(self):
+        self.lib.put("targets", {"count":4})
+        for i in (1,2,3,4):
+            p = paper(i, f"10.1234/{i}")
+            if i == 1:
+                p["s2_pdf"] = "https://example.org/1"
+            if i == 4:
+                p["pmcid"] = "PMC4"
+            self.lib.ingest(p, {"route":"keyword"})
+            self.lib.decide(p["id"], "include")
+        data = [{"externalIds":{"DOI":"10.1234/2"}, "openAccessPdf":{"url":"https://example.org/2"}}, None]
+        with patch("requests.request",return_value=response(body=data)) as http, \
+             patch.object(fulltext,"epmc_lookup",return_value={}) as lookup, \
+             patch.object(public_pdf,"fetch",side_effect=lambda url,path,mb:path.write_bytes(url.encode())), \
+             patch.object(cc.LitSearch,"download",side_effect=lambda pmc,path,mb,**kw:path.write_bytes(b"pmc")), \
+             patch("providers.download",side_effect=lambda wid,path,mb:path.write_bytes(b"oa")) as oa:
+            self.lib.download(["W1","W2","W3","W4"])
+            self.assertEqual(self.lib.counts["downloads"], 4)
+            self.assertEqual(self.lib.counts["saved"], 4)
+            self.assertEqual(lookup.call_count, 2)
+            self.assertEqual(oa.call_args.args[0], "W3")
+            self.assertEqual(self.lib.file_path("W2").read_bytes(), b"https://example.org/2")
+            with Library(self.cfg, self.root, log=lambda _:None) as again:
+                results = {p["id"]:p for p in again.results()}
+                self.assertEqual(results["W2"]["s2_pdf"], "https://example.org/2")
+                self.assertIn("s2_checked_day", results["W3"])
+                again.prepare_scholar_links([results["W2"],results["W3"]], None)
+                again.download(["W1","W2","W3","W4"])
+                self.assertEqual(again.counts["downloads"], 0)
+            http.assert_called_once()
+            self.assertEqual(http.call_args.args, ("POST", sources.S2 + "/batch"))
+            self.assertEqual(http.call_args.kwargs["json"]["ids"], ["DOI:10.1234/2","DOI:10.1234/3"])
+            self.assertFalse(http.call_args.kwargs["allow_redirects"])
+            oa.assert_called_once()
+
+    @patch.dict(os.environ, SEMANTIC_SCHOLAR_API_KEY="offline")
+    def test_probe_reuses_verified_link_at_download_and_rejects_wrong_doi(self):
+        p = dict(paper(1, "10.1234/test"), available=False)
+        self.lib.ingest(p, {"route":"keyword"})
+        self.lib.decide("W1", "include")
+        url = "https://example.org/new"
+        wrong = dict(externalIds={"DOI":"10.1234/other"}, openAccessPdf={"url":url})
+        right = dict(externalIds={"DOI":"10.1234/TEST"}, openAccessPdf={"url":url})
+        with patch.object(fulltext,"epmc_lookup",return_value={}) as epmc, \
+             patch("requests.request",side_effect=[response(403),response(body=[wrong]),response(body=[right])]) as http, \
+             patch.object(public_pdf,"fetch") as get:
+            for _ in range(2):
+                self.lib.check_pdfs()
+                self.assertNotIn("s2_checked_day", self.lib.results()[0])
+                self.assertEqual(self.lib.results()[0]["pdf"], "lookup")
+                get.assert_not_called()
+            self.lib.check_pdfs()
+            self.assertEqual(self.lib.results()[0]["pdf"], "ready")
+            with Library(self.cfg, self.root, log=lambda _:None) as again:
+                again.download(["W1"])
+            self.assertEqual([c.args[0] for c in get.call_args_list], [url, url])
+            self.assertEqual(http.call_count, 3)
+            self.assertEqual(epmc.call_count, 3)
+
+    @patch.dict(os.environ, SEMANTIC_SCHOLAR_API_KEY="offline")
+    def test_failed_duplicate_link_tried_once_then_next_source(self):
+        url = "https://example.org/old"
+        p = dict(paper(1), pdf_hint_url=url, pdf_hint="Europe PMC", s2_pdf=url,
+                 epmc_links=[url, "https://example.org/new"])
+        with patch.object(public_pdf, "fetch", side_effect=[ApiError("expired"),None]) as get:
+            self.assertEqual(self.lib.fetch_file(p, self.root/"1.pdf"), "Europe PMC")
+            self.assertEqual([c.args[0] for c in get.call_args_list], [url,"https://example.org/new"])
 
     def test_native_preprint_downloads(self):
         for doi, journal, match in [("10.1101/2020.01.01.123","bioRxiv","biorxiv.org/content/"),
@@ -672,9 +986,9 @@ class Joint(unittest.TestCase):
         linkout = response()
         linkout.content = (b"<root><ObjUrl><Url>https://example.org/free</Url><Attribute>free resource</Attribute>"
                            b"<Category>Full Text Sources</Category></ObjUrl></root>")
-        s2 = {"openAccessPdf":{"url":"https://example.org/from-s2"}}
+        s2 = {"DOI:10.1234/abc":{"s2_pdf":"https://example.org/from-s2"}}
         with patch.object(fulltext,"epmc_lookup",return_value={}), patch("requests.request",return_value=linkout), \
-             patch.object(sources,"s2_get",return_value=s2), \
+             patch.object(fulltext,"semantic_links",return_value=s2), \
              patch.object(public_pdf,"fetch",side_effect=[ApiError("locked"),None]) as dl:
             self.assertIn("Semantic Scholar",self.lib.fetch_file(p,self.root/"x.pdf"))
             self.assertEqual([c.args[0] for c in dl.call_args_list],
@@ -709,7 +1023,7 @@ class Joint(unittest.TestCase):
             p = dict(paper(1,"10.1234/abc"), id="W1" if known else "L1", available=known, pmid="23")
             with patch.object(fulltext,"epmc_lookup",side_effect=lambda _:events.append("epmc")), \
                  patch.object(fulltext,"pubmed_links",side_effect=lambda _:events.append("pubmed")), \
-                 patch.object(fulltext,"semantic_links",side_effect=lambda _:events.append("s2")), \
+                 patch.object(fulltext,"semantic_links",side_effect=lambda _:events.append("s2") or {}), \
                  patch("providers.works",side_effect=lambda _:events.append("doi") or [paper(1,p["doi"])]), \
                  patch("providers.download",side_effect=lambda *args:events.append("pdf")):
                 origin = self.lib.fetch_file(p, self.root/"1.pdf")
@@ -729,7 +1043,7 @@ class Joint(unittest.TestCase):
     def test_search_switches_on_transport_only_and_preserves_request(self):
         net = sources.SearchNetwork()
         result = response(body={"data": []})
-        with patch.object(sources, "pause"), patch("providers.time.sleep") as wait, \
+        with patch("providers.time.sleep") as wait, \
              patch("requests.request", side_effect=[requests.ReadTimeout(),requests.ConnectionError(),result]) as req:
             sources.page("semantic_scholar", "battery", 3, 9, None, None, network=net)
             self.assertEqual(wait.call_args_list, [call(2),call(4)])
@@ -740,7 +1054,7 @@ class Joint(unittest.TestCase):
                 self.assertEqual(c.kwargs["timeout"],(30,30))
             self.assertTrue(net.serial.is_set())
         net = sources.SearchNetwork()
-        with patch.object(sources, "pause"), patch("providers.time.sleep") as wait, \
+        with patch("providers.time.sleep") as wait, \
              patch("requests.request", side_effect=[response(429, **{"Retry-After":"8"}),result]) as req:
             sources.page("semantic_scholar", "battery", 3, 9, None, None, network=net)
             self.assertFalse(net.serial.is_set())
@@ -785,10 +1099,10 @@ class Joint(unittest.TestCase):
 
     @patch.dict(os.environ, SEMANTIC_SCHOLAR_API_KEY="offline")
     def test_scholar_external_id_does_not_trigger_retired_download(self):
-        with patch.object(fulltext, "semantic_links", return_value={"externalIds": {"ArXiv": "2301.12345"}}), \
+        ref = "a"*40
+        with patch("requests.request", return_value=response(body=[{"paperId":ref,"externalIds":{"ArXiv":"2301.12345"}}])), \
              patch.object(public_pdf, "fetch") as download:
-            resolver = fulltext.Resolver(lambda _: None, 1, set())
-            self.assertIsNone(resolver.discover({"s2_id": "a"*40}))
+            self.assertEqual(fulltext.semantic_links([ref]), {ref:{}})
             download.assert_not_called()
 
     @patch.dict(os.environ, SEMANTIC_SCHOLAR_API_KEY="offline")

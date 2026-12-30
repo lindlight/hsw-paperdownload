@@ -38,7 +38,14 @@
     <p id="summary"></p>
     <div id="doiIssues" hidden></div>
     <div class="toolbar">
-      <h2 id="count"></h2>
+      <div class="resultCount">
+        <h2 id="count"></h2>
+        <button type="button" id="exportCsv" title="导出本次检索的全部结果，无需勾选">
+          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M12 3v12m-5-5 5 5 5-5M4 16v4h16v-4"/>
+          </svg>导出 CSV
+        </button>
+      </div>
       <div class="batch">
         <label><input id="all" type="checkbox"><span id="selectText">全选可下载</span></label>
         <button id="download" class="primary" disabled>批量下载 PDF</button>

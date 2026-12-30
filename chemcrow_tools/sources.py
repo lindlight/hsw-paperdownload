@@ -3,17 +3,15 @@ import html
 import os
 import re
 import threading
-import time
 from contextlib import nullcontext
 from hashlib import sha256
 
 import providers
 from providers import ApiError
+from .titles import title_fields
 
 NAMES = {"europepmc": "Europe PMC", "semantic_scholar": "Semantic Scholar"}
 S2 = "https://api.semanticscholar.org/graph/v1/paper"
-_lock = threading.Lock()
-_last = {}
 
 
 class SearchNetwork:
@@ -42,20 +40,10 @@ class SearchNetwork:
 
         def report(message):
             if self.log:
-                mode = "代理" if via_proxy else "直连"
-                prefix = f"{name} · 逐路重试（{mode}） · " if self.serial.is_set() else ""
+                prefix = "逐路重试 · " if self.serial.is_set() else ""
                 self.log(prefix + message)
 
         return providers.retry_read(attempt, log=report)
-
-
-def pause(name, gap):
-    with _lock:
-        now = time.monotonic()
-        slot = max(now, _last.get(name, 0) + gap)
-        _last[name] = slot
-    if slot > now:
-        time.sleep(slot - now)
 
 
 def clean(text):
@@ -73,11 +61,11 @@ def identifier(kind, value):
 
 
 def record(kind, key, title, abstract, year, journal, authors, raw_doi, date, *, exact=False, **extra):
-    title, abstract = clean(title), clean(abstract)
+    fields, abstract = title_fields(title), clean(abstract)
     year = int(year) if re.fullmatch(r"\d{4}", str(year)) else None
-    if not title or not key or (not exact and (not abstract or year is None)):
+    if not fields["title"] or not key or (not exact and (not abstract or year is None)):
         return None
-    return dict(id=identifier(kind, key), title=title, abstract=abstract, year=year,
+    return dict(id=identifier(kind, key), **fields, abstract=abstract, year=year,
                 journal=clean(journal), authors=[clean(a) for a in authors if a], doi=doi(raw_doi),
                 date=date, available=False, **extra)
 
@@ -90,7 +78,6 @@ def s2_get(path, params, **opts):
     key = s2_key()
     if not key:
         raise ApiError("Semantic Scholar 未配置密钥，已暂停")
-    pause("s2", 1.1)
     return providers.parse(providers.request("Semantic Scholar", "GET", S2 + path, params=params,
         headers={"x-api-key": key}, timeout=(30, 30), allow_redirects=False, **opts))
 

@@ -10,7 +10,7 @@ function needsOpenAlex(p) {
 }
 
 let current = location.hash.slice(1)
-let state, timer, batch, single, sending = false
+let state, timer, batch, single, sending = false, exporting = false
 let refreshId = 0
 
 function element(tag, text, cls) {
@@ -70,6 +70,38 @@ function pdfDialog(heading, message, source = "") {
 
 $("pdfClose").onclick = () => $("pdfDialog").close()
 
+function saveBlob(file, filename) {
+  const url = URL.createObjectURL(file)
+  const a = element("a")
+  a.href = url
+  a.download = filename
+  document.body.append(a)
+  a.click()
+  a.remove()
+  setTimeout(() => URL.revokeObjectURL(url), 60000)
+}
+
+$("exportCsv").onclick = async () => {
+  const id = state.id
+  const mode = state.targets.mode === "doi" ? "DOI检索" : "主题检索"
+  exporting = true
+  $("exportCsv").disabled = true
+  try {
+    const response = await fetch("/search.csv?" + new URLSearchParams({id}))
+    if (!response.ok || !response.headers.get("content-type")?.startsWith("text/csv")) {
+      const error = await response.json().catch(() => ({}))
+      throw Error(error.error || "无法读取检索记录")
+    }
+    const stamp = new Date().toISOString().replace(/[-:]/g, "").slice(0, 15) + "Z"
+    saveBlob(await response.blob(), mode + "_" + stamp + ".csv")
+  } catch (error) {
+    if (current === id) $("notice").textContent = "导出失败，" + error.message
+  } finally {
+    exporting = false
+    $("exportCsv").disabled = state.busy || sending
+  }
+}
+
 async function saveSingle(p, cached) {
   sending = true
   render()
@@ -81,14 +113,7 @@ async function saveSingle(p, cached) {
       throw Error("无法读取 PDF，请刷新后重试")
     const file = await response.blob()
     if (!file.size) throw Error("PDF 文件为空，请重试")
-    const url = URL.createObjectURL(file)
-    const a = element("a")
-    a.href = url
-    a.download = p.pdf_filename
-    document.body.append(a)
-    a.click()
-    a.remove()
-    setTimeout(() => URL.revokeObjectURL(url), 60000)
+    saveBlob(file, p.pdf_filename)
     const origin = p.pdf_source || "未记录"
     pdfDialog("PDF 已发送至浏览器", p.pdf_filename,
       cached ? "本地缓存 · 原下载来源为 " + origin : "下载来源 · " + origin)
@@ -100,14 +125,18 @@ async function saveSingle(p, cached) {
   }
 }
 
+function canSelect(p) {
+  return ["ready", "saved", "failed"].includes(p.pdf)
+}
+
 function pdfAction(p, lookupUrl) {
-  if (p.pdf === "lookup" && lookupUrl) {
+  if (!canSelect(p) && lookupUrl) {
     const a = link("查找 PDF ↗", lookupUrl)
     a.className = "pdfButton pdfAction"
     a.title = "在新标签页打开论文详情"
     return a
   }
-  if (p.pdf === "missing" || p.pdf === "lookup") return element("span", "暂无 PDF", "missing")
+  if (!canSelect(p)) return element("span", "暂无 PDF", "missing")
   const actions = element("div", null, "pdfAction")
   const saved = p.pdf === "saved"
   if (saved) {
@@ -126,13 +155,13 @@ function pdfAction(p, lookupUrl) {
 }
 
 function toggle(p, checked) {
-  if (checked) selected.add(p.id)
+  if (checked && canSelect(p)) selected.add(p.id)
   else selected.delete(p.id)
   selection()
 }
 
 function selection() {
-  const selectable = state.papers.filter(p => p.pdf !== "missing")
+  const selectable = state.papers.filter(canSelect)
   const needs = selectable.filter(p => p.pdf !== "saved")
   const used = needs.filter(p => selected.has(p.id)).length
   const oaUsed = needs.reduce((n,p) => n + (selected.has(p.id) ? needsOpenAlex(p) : 0), 0)
@@ -149,7 +178,7 @@ function selection() {
   $("all").disabled = locked || (!more && !selected.size)
   $("all").checked = selected.size > 0 && !more
   $("all").indeterminate = selected.size > 0 && more
-  $("selectText").textContent = capped ? "选满本批" : "全选"
+  $("selectText").textContent = capped ? "选满本批" : "全选可下载"
   const saved = selected.size - used
   const details = []
   if (selected.size) details.push("ZIP 内含按 DOI 命名的 PDF 和 CSV 清单")
@@ -158,10 +187,27 @@ function selection() {
   if (capped) details.push("受本批数量或 OpenAlex 预算限制")
   if (needs.some(p => selected.has(p.id) && p.alternative_pdf))
     details.push("优先免费来源，未取得 PDF 时再尝试 OpenAlex")
-  if (needs.some(p => p.pdf === "lookup")) details.push("「查找 PDF」打开论文页面，批量下载时自动查找全文")
+  if (selectable.length < state.papers.length)
+    details.push("可勾选 " + selectable.length + " 篇，未确认 PDF 来源的文献可点「查找 PDF」")
   $("limit").textContent = details.join(" · ")
   $("download").disabled = locked || !selected.size
   $("download").textContent = selected.size ? "批量下载 PDF（" + selected.size + "）" : "批量下载 PDF"
+}
+
+function titleLabel(p) {
+  const label = element("label")
+  if (!p.title_parts?.length) label.textContent = p.title
+  else for (const [text, styles] of p.title_parts) {
+    let parent = label
+    for (const tag of styles) {
+      if (!["sup", "sub", "i", "b"].includes(tag)) continue
+      const node = element(tag)
+      parent.append(node)
+      parent = node
+    }
+    parent.append(document.createTextNode(text))
+  }
+  return label
 }
 
 function card(p) {
@@ -172,9 +218,10 @@ function card(p) {
   box.type = "checkbox"
   box.id = "check-" + p.id
   box.setAttribute("aria-label", "选择 " + p.title)
-  box.disabled = p.pdf === "missing"
+  box.disabled = !canSelect(p)
+  if (box.disabled) box.title = "尚未确认 PDF 来源，暂不可批量下载"
   box.onchange = () => toggle(p, box.checked)
-  const label = element("label", p.title)
+  const label = titleLabel(p)
   label.htmlFor = box.id
   const title = element("h3")
   title.append(label)
@@ -242,6 +289,7 @@ function render() {
   document.body.classList.toggle("compact", Boolean(current))
   const locked = state.busy || sending
   $("ask").disabled = question.disabled = $("resume").disabled = locked
+  $("exportCsv").disabled = locked || exporting
   $("home").disabled = $("history").disabled = locked
   $("recent").replaceChildren()
   for (const row of state.history) {
@@ -319,7 +367,7 @@ function topicSummary(locked) {
 }
 
 function renderPapers(locked, interrupted, exact) {
-  const visible = new Set(state.papers.filter(p => p.pdf !== "missing").map(p => p.id))
+  const visible = new Set(state.papers.filter(canSelect).map(p => p.id))
   for (const id of selected) if (!visible.has(id)) selected.delete(id)
   const opened = new Set([...$("papers").querySelectorAll("details[open]")]
     .map(node => node.closest("article").dataset.paperId))
@@ -438,7 +486,7 @@ $("all").onchange = () => {
   if ($("all").checked) {
     for (const p of state.papers) {
       if (p.pdf === "saved") selected.add(p.id)
-      else if (p.pdf !== "missing" && remaining > 0 && oa >= needsOpenAlex(p)) {
+      else if (canSelect(p) && remaining > 0 && oa >= needsOpenAlex(p)) {
         oa -= needsOpenAlex(p)
         selected.add(p.id)
         remaining--

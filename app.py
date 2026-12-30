@@ -15,7 +15,7 @@ from contextlib import closing, contextmanager
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlsplit
 
-from batch_export import Batch, pdf_name
+from batch_export import Batch, pdf_name, search_csv
 from chemcrow_tools import doi_lookup
 from library import Library, dumps
 from providers import ApiError, BudgetError
@@ -92,6 +92,9 @@ def state(qid, scope=""):
         papers = lib.results() if qid else []
         for paper in papers:
             paper.pop("s2_pdf", None)
+            paper.pop("s2_checked_day", None)
+            paper.pop("epmc_links", None)
+            paper.pop("oa_pdf_url", None)
             paper.pop("pdf_hint_url", None)
             if paper["pdf"] == "saved":
                 paper["pdf_filename"] = pdf_name(paper, set())
@@ -116,7 +119,8 @@ def finish_checks(lib, qid, token, original):
             if token.is_set():
                 return
             lib.log = lambda _: None
-            lib.check_scholar_pdfs(cancel=token)
+            lib.network.log = lib.log
+            lib.check_pdfs(cancel=token)
             if token.is_set():
                 return
             summary = dict(original, **lib.counts)
@@ -145,7 +149,7 @@ def background(action, cfg, selected):
                 job["message"] = "。".join(lib.warnings)
                 if action == "download":
                     job["message"] = "。".join([f"新下载 {lib.counts['saved']} 篇，失败 {lib.counts['failed']} 篇", *lib.warnings])
-            if action in ("ask", "resume", "retry") and lib.scholar_candidates():
+            if action in ("ask", "resume", "retry") and lib.pdf_candidates():
                 original = lib.get("summary")
                 token = threading.Event()
                 with checks_lock:
@@ -275,6 +279,15 @@ class Handler(BaseHTTPRequestHandler):
         try:
             if path == "/state":
                 return self.respond(state(qid, self.scope()))
+            if path == "/search.csv":
+                if not qid:
+                    raise ValueError("请先选择检索记录")
+                snapshot = state(qid, self.scope())
+                if snapshot["busy"]:
+                    raise ValueError("请等待当前任务结束后再导出")
+                payload = search_csv(snapshot)
+                self.headers_for(200, "text/csv; charset=utf-8", len(payload), "search-results.csv")
+                return self.wfile.write(payload)
             if path.startswith("/pdf/") or path == "/papers.zip":
                 scope = self.scope()
                 recent = recent_queries(scope)
