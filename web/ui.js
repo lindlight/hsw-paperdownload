@@ -11,6 +11,7 @@ function needsOpenAlex(p) {
 
 let current = location.hash.slice(1)
 let state, timer, batch, single, sending = false
+let refreshId = 0
 
 function element(tag, text, cls) {
   const node = document.createElement(tag)
@@ -112,6 +113,8 @@ function pdfAction(p, lookupUrl) {
   if (saved) {
     if (p.pdf_source) actions.append(element("small", "下载来源 · " + p.pdf_source))
     actions.append(link("打开 PDF ↗", pdfUrl(p)))
+  } else if (p.pdf_hint && p.pdf === "ready") {
+    actions.append(element("small", "可用来源 · " + p.pdf_hint))
   }
   const active = single === p.id
   const button = element("button", active ? "下载中…" : p.pdf === "failed" ? "重试下载" : "下载 PDF", "pdfButton")
@@ -163,6 +166,7 @@ function selection() {
 
 function card(p) {
   const article = element("article")
+  article.dataset.paperId = p.id
   const body = element("div")
   const box = element("input")
   box.type = "checkbox"
@@ -214,7 +218,7 @@ function doiSummary() {
   const usage = state.summary
   if (!state.busy && Number.isInteger(usage.doi_cache_hits)) {
     parts.push("本地命中 " + usage.doi_cache_hits + " 篇", "免费库新增 " + usage.doi_free_hits + " 篇",
-      "需 OpenAlex 补查 " + usage.doi_fallback + " 篇")
+      "需 OpenAlex 补查题录 " + usage.doi_fallback + " 篇")
   }
   if (!state.busy) parts.push("OpenAlex " + (state.summary.openalex || 0) + " 次，未调用模型")
   $("summary").textContent = parts.join("  ·  ")
@@ -273,6 +277,13 @@ function render() {
   $("doiIssues").hidden = true
   if (exact) doiSummary()
   else topicSummary(locked)
+  if (!state.busy && state.checking_pdf) {
+    $("summary").textContent += "  ·  正在后台检查 PDF，可继续检索或下载"
+  } else if (!state.busy && state.summary.pdf_checked) {
+    const s = state.summary
+    $("summary").textContent += "  ·  PDF 检查 " + s.pdf_checked + " 篇，免费来源确认 " + s.pdf_free +
+      " 篇，OpenAlex 确认 " + s.pdf_openalex + " 篇（补查全文状态 " + s.pdf_oa_requests + " 次）"
+  }
   const {count} = state.targets
   $("count").textContent = interrupted && !state.papers.length ? "检索未完成" :
     "返回 " + state.papers.length + (count ? " / " + count : "") + " 篇"
@@ -310,7 +321,14 @@ function topicSummary(locked) {
 function renderPapers(locked, interrupted, exact) {
   const visible = new Set(state.papers.filter(p => p.pdf !== "missing").map(p => p.id))
   for (const id of selected) if (!visible.has(id)) selected.delete(id)
-  $("papers").replaceChildren(...state.papers.map(card))
+  const opened = new Set([...$("papers").querySelectorAll("details[open]")]
+    .map(node => node.closest("article").dataset.paperId))
+  $("papers").replaceChildren(...state.papers.map(p => {
+    const node = card(p)
+    const details = node.querySelector("details")
+    if (details && opened.has(p.id)) details.open = true
+    return node
+  }))
   if (!exact && !interrupted && !state.papers.length && !state.busy && !state.pending && !state.job.message) {
     $("papers").append(element("p","本次没有找到摘要证据充分的论文，可以放宽年份或研究条件后再试。","empty"))
   }
@@ -320,24 +338,32 @@ function renderPapers(locked, interrupted, exact) {
   selection()
 }
 
-async function refresh(fill = false) {
+async function refresh(fill = false, polling = false) {
   clearTimeout(timer)
   const id = current
+  const requestId = ++refreshId
   try {
     const result = await request("/state?id=" + encodeURIComponent(id))
-    if (current !== id) return
+    if (current !== id || requestId !== refreshId) return
+    const backgroundOnly = polling && state?.checking_pdf && result.checking_pdf &&
+      !state.busy && !result.busy && !single && !batch && result.id === state.id
+    if (backgroundOnly && state.papers.length === result.papers.length &&
+        result.papers.every((p,i) => p.id === state.papers[i].id && p.pdf === state.papers[i].pdf)) {
+      timer = setTimeout(() => refresh(false, true), 1500)
+      return
+    }
     state = result
     if (fill && id) question.value = state.question
     if (single && !state.busy) {
       const paper = state.papers.find(p => p.id === single)
       single = null
-      return await saveSingle(paper, false)
-    }
-    render()
-    if (state.busy) timer = setTimeout(() => refresh(), 1400)
+      await saveSingle(paper, false)
+    } else render()
+    if (state.busy || state.checking_pdf) timer = setTimeout(() => refresh(false, true), state.busy ? 800 : 1500)
   } catch (error) {
+    if (current !== id || requestId !== refreshId) return
     $("notice").textContent = error.message
-    if (state?.busy || single) timer = setTimeout(() => refresh(), 4000)
+    if (state?.busy || state?.checking_pdf || single) timer = setTimeout(() => refresh(), 4000)
     else $("home").disabled = false
   }
 }
@@ -365,6 +391,8 @@ function openQuery(id) {
 
 async function submit(action, routes, paperId) {
   if (sending || state?.busy || single) return
+  clearTimeout(timer)
+  refreshId++
   sending = true
   if (paperId) {
     single = paperId
@@ -399,6 +427,7 @@ async function submit(action, routes, paperId) {
     }
     $("ask").disabled = false
     $("notice").textContent = error.message
+    if (state?.checking_pdf) timer = setTimeout(() => refresh(), 1500)
   }
 }
 

@@ -2,9 +2,10 @@ import json
 import os
 import re
 import sqlite3
+import threading
 import time
 import unicodedata
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from contextlib import closing
 from datetime import date, datetime, timedelta
 from math import ceil
@@ -106,7 +107,9 @@ class Library:
         self.db = sqlite3.connect(self.folder / "library.sqlite", timeout=10)
         self.db.row_factory = sqlite3.Row
         self.db.executescript(SCHEMA)
-        self.usage = sqlite3.connect(Path(root) / "usage.sqlite", timeout=10)
+        self.usage_lock = threading.RLock()
+        self.usage = sqlite3.connect(Path(root) / "usage.sqlite", timeout=10, check_same_thread=False)
+        self.workers = ThreadPoolExecutor(max_workers=3)
         self.usage.execute("CREATE TABLE IF NOT EXISTS usage(day TEXT PRIMARY KEY, n INTEGER)")
         self.counts = dict(rounds=0, openalex=0, model=0, chemcrow=0, chemcrow_hits=0,
                            source_hits={}, downloads=0, new=0, include=0, review=0, exclude=0, saved=0, failed=0)
@@ -118,6 +121,7 @@ class Library:
         return self
 
     def __exit__(self, *args):
+        self.workers.shutdown()
         self.db.close()
         self.usage.close()
 
@@ -130,14 +134,19 @@ class Library:
             self.db.execute("INSERT OR REPLACE INTO state VALUES(?,?)", (name, dumps(value)))
 
     def used(self):
-        row = self.usage.execute("SELECT n FROM usage WHERE day=?", (today(),)).fetchone()
-        return row[0] if row else 0
+        with self.usage_lock:
+            row = self.usage.execute("SELECT n FROM usage WHERE day=?", (today(),)).fetchone()
+            return row[0] if row else 0
 
     def limit(self, name, automatic):
         value = self.limits[name]
         return automatic if value == "auto" else value
 
     def reserve(self, service):
+        with self.usage_lock:
+            self._reserve(service)
+
+    def _reserve(self, service):
         cap = self.limit(service + "_per_run", float("inf"))
         if self.counts[service] >= cap:
             raise BudgetError(f"{service} 本次请求已达上限")
@@ -239,6 +248,8 @@ class Library:
             for attr in ("pmcid", "pmid", "s2_id", "epmc_ref", "pmc_pdf", "preprint"):
                 if paper.get(attr) and not old.get(attr):
                     old[attr] = paper[attr]
+            if "s2_pdf" in paper:
+                old["s2_pdf"] = paper["s2_pdf"]
             if old.get("pmc_pdf") and status == "missing":
                 status = "ready"
             if paper["id"].startswith("W") and not old["id"].startswith("W"):
@@ -257,7 +268,7 @@ class Library:
         self.db.execute("""INSERT INTO records(id,doi,stage,paper,sources,version,pdf)
                            VALUES(?,?,'pending',?,?,?,?)""",
                         (paper["id"], paper["doi"], dumps(paper), dumps([source]), self.version,
-                         "ready" if paper["available"] or paper.get("pmc_pdf") else "missing"))
+                         "ready" if paper["available"] or paper.get("pmc_pdf") or paper.get("pdf_hint") else "missing"))
         self.counts["new"] += 1
         return not row
 
@@ -371,37 +382,45 @@ class Library:
         online = [d for d in targets["dois"] if d not in cached]
         matched = set(cached)
         self.counts.update(doi_cache_hits=len(cached), doi_free_hits=0, doi_fallback=0)
-        for route in self.doi_routes():
-            if retry_routes and route not in retry_routes:
-                continue
-            # Both free sources see the same cache misses so their metadata can merge.
-            pending = online
-            if retry_routes:
-                failed = errors.pop(route, {})
-                pending = [d for d in pending if d in failed]
-            if route == "openalex_doi":
-                pending = [d for d in pending if d not in matched]
-                self.counts["doi_fallback"] = len(pending)
+        def collect(route, pending):
+            results = []
             done = 0
             for group in doi_lookup.groups(pending):
                 self.log(f"{doi_lookup.NAMES[route]} 精确查询 DOI · {done + 1}–{done + len(group)} / {len(pending)}")
                 try:
-                    rows = doi_lookup.lookup(self, route, group)
+                    results.extend(doi_lookup.lookup(self, route, group))
                 except (ApiError, BudgetError) as exc:
-                    # Defer the rest of this channel after exhausted retries; other sources still run.
-                    errors[route] = {d: str(exc) for d in pending[done:]}
-                    break
-                for paper in rows:
-                    with self.db:
-                        self.ingest(paper, {"route": route})
-                        row = self.db.execute("SELECT id,stage FROM records WHERE doi=?", (paper["doi"],)).fetchone()
-                        if row and row["stage"] in ("pending", "review"):
-                            self.decide(row["id"], "include", "DOI 与输入完全匹配，未进行主题评分。")
-                        if row and paper["doi"] not in matched:
-                            matched.add(paper["doi"])
-                            if route != "openalex_doi":
-                                self.counts["doi_free_hits"] += 1
+                    return results, {d: str(exc) for d in pending[done:]}
                 done += len(group)
+            return results, {}
+
+        # Start both free catalogues together. Only dispatch OpenAlex after merging both.
+        tasks = {}
+        for route in self.doi_routes():
+            if retry_routes and route not in retry_routes:
+                continue
+            pending = online if not retry_routes else [d for d in online if d in errors.get(route, {})]
+            if route == "openalex_doi":
+                tasks[route] = pending
+            else:
+                tasks[route] = self.workers.submit(collect, route, pending)
+        for route, task in tasks.items():
+            if route == "openalex_doi":
+                pending = [d for d in task if d not in matched]
+                self.counts["doi_fallback"] = len(pending)
+                rows, errors[route] = collect(route, pending)
+            else:
+                rows, errors[route] = task.result()
+            for paper in rows:
+                with self.db:
+                    self.ingest(paper, {"route": route})
+                    row = self.db.execute("SELECT id,stage FROM records WHERE doi=?", (paper["doi"],)).fetchone()
+                    if row and row["stage"] in ("pending", "review"):
+                        self.decide(row["id"], "include", "DOI 与输入完全匹配，未进行主题评分。")
+                    if row and paper["doi"] not in matched:
+                        matched.add(paper["doi"])
+                        if route != "openalex_doi":
+                            self.counts["doi_free_hits"] += 1
         errors = {r: {d: msg for d, msg in failed.items() if d not in matched}
                   for r, failed in errors.items()}
         errors = {r: failed for r, failed in errors.items() if failed}
@@ -553,6 +572,9 @@ class Library:
                 break
             self.counts["rounds"] = number
             batches = []
+            calls = {}
+            parallel = (conversational and not retry_routes
+                        and self.limits["openalex_per_run"] == self.limits["openalex_per_day"] == "auto")
             for route, field in routes.items():
                 if route not in active or (not retry_routes and pool and total >= pool):
                     continue
@@ -564,8 +586,21 @@ class Library:
                 params = {field: plan[route], "filter": ",".join(current_filters), "per_page": size, "page": page}
                 label = "关键词" if route == "keyword" else "语义"
                 self.log(f"第 {number} 轮 · {label}检索第 {page} 页 · 已纳入 {included} 篇")
+                future = (self.workers.submit(self.openalex_read, providers.works, params, semantic=route == "semantic")
+                          if parallel else None)
+                calls[route] = (params, label, future)
+
+            # Overlap both OpenAlex reads with the independent literature search. Merge in
+            # fixed route order so network timing never decides who gets the last pool slot.
+            extra = active.difference(routes)
+            lit = []
+            if extra and parallel:
+                lit = self.extra_batches(extra, active, pages, pool, target, years, number)
+            for route, (params, label, future) in calls.items():
+                size, page = sizes[route], params["page"]
                 try:
-                    results = self.openalex_read(providers.works, params, semantic=route == "semantic")
+                    results = (future.result() if future else
+                               self.openalex_read(providers.works, params, semantic=route == "semantic"))
                 except BudgetError as exc:
                     if not conversational:
                         self.store_round(batches, since, years, pool, pages, cursor_key)
@@ -580,7 +615,7 @@ class Library:
                     self.failed_routes.add(route)
                     self.warnings.append(f"{label}检索未完成（{exc}）")
                     active.discard(route)
-                    if "HTTP 401" in str(exc) or "HTTP 403" in str(exc):
+                    if not parallel and ("HTTP 401" in str(exc) or "HTTP 403" in str(exc)):
                         stop = "请检查 OpenAlex 密钥与权限"
                         active.difference_update(routes)
                         break
@@ -599,19 +634,12 @@ class Library:
                 if len(results) < size or size * page >= windows[route]:
                     active.discard(route)
 
-            extra = active.difference(routes)
             if extra:
-                self.log(f"第 {number} 轮 · 联合检索 " + "、".join(sources.NAMES[s] for s in sorted(extra)))
-                size = min(self.chem["page_size"], pool or target or self.chem["page_size"])
-                try:
-                    lit = self.literature_batches(active, pages, size, years)
-                    if lit:
-                        batches.insert(1, lit[0])
-                        batches.extend(lit[1:])
-                except (ApiError, BudgetError) as exc:
-                    self.failed_routes.update(extra)
-                    self.warnings.append(f"ChemCrow 检索未完成（{exc}）")
-                    active.difference_update(extra)
+                if not parallel:
+                    lit = self.extra_batches(extra, active, pages, pool, target, years, number)
+                if lit:
+                    batches.insert(1, lit[0])
+                    batches.extend(lit[1:])
                 if stop and active.intersection(extra):
                     self.warnings.append(stop)
                     stop = ""
@@ -636,6 +664,17 @@ class Library:
         if not self.warnings:
             self.put(self.window_key, today())
 
+    def extra_batches(self, extra, active, pages, pool, target, years, number):
+        self.log(f"第 {number} 轮 · 联合检索 " + "、".join(sources.NAMES[s] for s in sorted(extra)))
+        size = min(self.chem["page_size"], pool or target or self.chem["page_size"])
+        try:
+            return self.literature_batches(active, pages, size, years)
+        except (ApiError, BudgetError) as exc:
+            self.failed_routes.update(extra)
+            self.warnings.append(f"ChemCrow 检索未完成（{exc}）")
+            active.difference_update(extra)
+            return []
+
     def decide(self, wid, decision, reason="", quote="", manual=False, score=None):
         if decision not in ("include", "exclude", "review"):
             raise ValueError("无效筛选操作")
@@ -656,9 +695,10 @@ class Library:
 
     def screen(self):
         batch_size = self.search["batch_size"]
+        width = 2 if self.limits["model_per_run"] == self.limits.get("model_per_day","auto") == "auto" else 1
         while True:
             rows = self.db.execute("SELECT paper FROM records WHERE stage='pending' ORDER BY rowid LIMIT ?",
-                                   (batch_size,)).fetchall()
+                                   (batch_size * width,)).fetchall()
             if not rows:
                 return
             batch = []
@@ -671,12 +711,23 @@ class Library:
             if not batch:
                 continue
             self.log(f"去重后 {self.totals()[0]} 篇，正在精筛 {len(batch)} 篇摘要")
-            result = self.model_result(providers.SCREEN, {"criteria": self.research, "papers": batch})
-            items = result["results"]
-            for paper in batch:
-                matches = [i for i in items if isinstance(i, dict) and i.get("id") == paper["id"]]
-                item = matches[0] if len(matches) == 1 else None
-                self.decide(paper["id"], *verify_decision(item, paper["abstract"]), score=(item or {}).get("score"))
+            groups = [batch[i:i+batch_size] for i in range(0, len(batch), batch_size)]
+            tasks = [(group,self.workers.submit(self.model_result, providers.SCREEN,
+                       {"criteria":self.research,"papers":group})) for group in groups]
+            failure = None
+            for group, future in tasks:
+                try:
+                    items = future.result()["results"]
+                except (ApiError, BudgetError) as exc:
+                    # Save the successful batch even if its sibling is rate limited.
+                    failure = exc
+                    continue
+                for paper in group:
+                    matches = [i for i in items if isinstance(i, dict) and i.get("id") == paper["id"]]
+                    item = matches[0] if len(matches) == 1 else None
+                    self.decide(paper["id"], *verify_decision(item, paper["abstract"]), score=(item or {}).get("score"))
+            if failure:
+                raise failure
 
     def check_content(self, ids):
         mapped = {r["id"]: r["openalex_id"] for r in self.records() if r.get("openalex_id")}
@@ -712,6 +763,60 @@ class Library:
             self.put("refresh_cursor", rows[-1][0])
             self.log(f"已补查 {len(rows)} 篇全文状态")
 
+    def scholar_candidates(self):
+        return [p for p in self.results() if p.get("s2_id") and p["pdf"] == "lookup"] if self.multi_source else []
+
+    def check_scholar_pdfs(self, cancel=None):
+        papers = self.scholar_candidates()
+        if not papers:
+            return
+        self.log(f"正在检查 {len(papers)} 篇 Semantic Scholar 文献的免费 PDF 来源")
+        self.counts.update(pdf_checked=len(papers), pdf_free=0, pdf_openalex=0, pdf_oa_requests=0)
+
+        def probe(p):
+            if cancel and cancel.is_set():
+                return None
+            try:
+                return fulltext.Availability(self.limits["pdf_mb"]).check(p)
+            except (ApiError, OSError, TypeError, KeyError, ValueError, AttributeError, IndexError):
+                return None
+
+        def mark(wid, info):
+            with self.db:
+                self.db.execute("""UPDATE records SET paper=json_patch(paper,?),pdf='ready'
+                                   WHERE id=? AND stage='include' AND pdf='missing'""", (dumps(info), wid))
+
+        # Only the main thread updates SQLite or consumes OpenAlex budget.
+        pending = {}
+        with ThreadPoolExecutor(max_workers=min(4, len(papers))) as pool:
+            futures = {pool.submit(probe, p): p for p in papers}
+            for future in as_completed(futures):
+                if cancel and cancel.is_set():
+                    return
+                p, hint = futures[future], future.result()
+                if hint:
+                    mark(p["id"], hint)
+                    self.counts["pdf_free"] += 1
+                elif p.get("doi") and not p.get("openalex_id") and not p["id"].startswith("W"):
+                    pending[p["doi"]] = p["id"]
+        if not pending:
+            return
+        self.log(f"免费渠道未确认，正在通过 OpenAlex 补查 {len(pending)} 篇 PDF 状态")
+        before = self.counts["openalex"]
+        for group in doi_lookup.groups([p["doi"] for p in papers if p.get("doi") in pending]):
+            if cancel and cancel.is_set():
+                return
+            try:
+                rows = doi_lookup.lookup(self, "openalex_doi", group)
+            except (ApiError, BudgetError) as exc:
+                self.warnings.append(f"OpenAlex 全文状态补查未完成（{exc}），已保留检索结果")
+                break
+            for row in rows:
+                if row.get("available"):
+                    mark(pending[row["doi"]], dict(available=True, openalex_id=row["id"], pdf_hint="OpenAlex"))
+                    self.counts["pdf_openalex"] += 1
+        self.counts["pdf_oa_requests"] = self.counts["openalex"] - before
+
     def file_path(self, wid):
         return self.pdf_dir / (wid + ".pdf")
 
@@ -726,8 +831,9 @@ class Library:
             if not match or not match["available"]:
                 raise ApiError("OpenAlex 未提供 PDF")
             wid = match["id"]
-            with self.db:
-                self.db.execute("""UPDATE records SET paper=json_set(paper,'$.openalex_id',?,
+            # Download workers do not share the foreground SQLite connection.
+            with closing(sqlite3.connect(self.folder / "library.sqlite", timeout=10)) as db, db:
+                db.execute("""UPDATE records SET paper=json_set(paper,'$.openalex_id',?,
                                  '$.available',json(?)) WHERE id=?""",
                                 (wid, dumps(match["available"]), paper["id"]))
         self.openalex_read(providers.download, wid, target, self.limits["pdf_mb"])
@@ -753,20 +859,29 @@ class Library:
             selected = self.check_selection(selected)
         if not selected:
             return
-        for wid in selected:
+
+        def fetch(wid):
             target = self.file_path(wid)
-            target.parent.mkdir(exist_ok=True)
             error = ""
             origin = records[wid].get("pdf_source")
-            if not target.exists():
-                self.counts["downloads"] += 1
+            needed = not target.exists()
+            if needed:
                 self.log(f"下载 {wid} · PDF")
                 try:
                     origin = self.fetch_file(records[wid], target)
                 except (ApiError, BudgetError, OSError) as exc:
                     error = str(exc)
-                    self.counts["failed"] += 1
                     self.log(error)
+            return needed, origin, error
+
+        # Honour selection order for explicit budgets. Otherwise overlap at most three files.
+        if self.limits["openalex_per_run"] == self.limits["openalex_per_day"] == "auto":
+            files = self.workers.map(fetch, selected)
+        else:
+            files = map(fetch, selected)
+        for index, (wid, (needed, origin, error)) in enumerate(zip(selected, files), 1):
+            self.counts["downloads"] += int(needed)
+            self.counts["failed"] += int(bool(error))
             status = "failed" if error else "saved"
             with self.db:
                 self.db.execute("UPDATE records SET pdf=?,error=?,paper=json_set(paper,'$.pdf_source',?) WHERE id=?",
@@ -774,6 +889,7 @@ class Library:
             self.put("download_cursor", wid)
             if not error:
                 self.counts["saved"] += 1
+            self.log(f"PDF 处理进度 {index} / {len(selected)}，失败 {self.counts['failed']} 篇")
 
     def check_selection(self, selected):
         if not isinstance(selected, list) or not selected or not all(isinstance(i, str) for i in selected):
@@ -794,7 +910,7 @@ class Library:
                           self.limit("openalex_per_day", float("inf")) - self.used()))
 
     def results(self):
-        papers = [p for p in self.records() if p["stage"] == "include"]
+        papers = self.records(included_only=True)
         for p in papers:
             # Older records may still contain download metadata for the retired format.
             p.pop("xml", None)
@@ -816,7 +932,7 @@ class Library:
         count = (targets or self.get(self.plan_key) or {}).get("count")
         return papers[:count or None]
 
-    def run(self, action, selected=None):
+    def run(self, action, selected=None, *, defer_pdf=False):
         status = "已完成"
         interrupted = False
         retry_routes = self.check_retry(selected) if action == "retry" else None
@@ -841,6 +957,8 @@ class Library:
                 self.plan()
             if action == "download":
                 self.download(selected)
+            if not defer_pdf and action in ("ask", "resume", "retry", "run", "update"):
+                self.check_scholar_pdfs()
             if self.warnings:
                 status = "。".join(self.warnings)
             if self.counts["failed"]:
@@ -862,8 +980,9 @@ class Library:
                      f"纳入 {self.counts['include']}，待复核 {self.counts['review']}，"
                      f"排除 {self.counts['exclude']}，保存 PDF {self.counts['saved']}")
 
-    def records(self):
-        rows = self.db.execute("SELECT * FROM records WHERE stage<>'exclude' ORDER BY rowid DESC")
+    def records(self, *, included_only=False):
+        condition = "stage='include'" if included_only else "stage<>'exclude'"
+        rows = self.db.execute(f"SELECT * FROM records WHERE {condition} ORDER BY rowid DESC")
         return [dict(json.loads(row["paper"]), stage=row["stage"], sources=json.loads(row["sources"]),
                      reason=row["reason"], evidence=row["evidence"], pdf=row["pdf"], error=row["error"],
                      manual=bool(row["manual"])) for row in rows]

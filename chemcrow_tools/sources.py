@@ -103,13 +103,16 @@ def s2_row(row, *, exact=False):
         return None
     pmcid = re.sub("^PMC", "", str(refs.get("PubMedCentral") or ""))
     pmid = str(refs.get("PubMed") or "")
+    pdf = row.get("openAccessPdf")
+    url = pdf.get("url") if isinstance(pdf, dict) else None
     return record("s2", key, row.get("title"), row.get("abstract"), row.get("year"), row.get("venue"),
                   [a.get("name") for a in row.get("authors") or []], refs.get("DOI"), row.get("publicationDate"),
-                  exact=exact, s2_id=key, pmcid="PMC"+pmcid if pmcid.isdigit() else "", pmid=pmid if pmid.isdigit() else "",
+                  exact=exact, s2_id=key, s2_pdf=url if isinstance(url, str) else "",
+                  pmcid="PMC"+pmcid if pmcid.isdigit() else "", pmid=pmid if pmid.isdigit() else "",
                   preprint="Preprint" in types or (bool(refs.get("ArXiv")) and not row.get("venue")))
 
 
-S2_FIELDS = "title,year,abstract,authors,venue,publicationDate,externalIds,publicationTypes"
+S2_FIELDS = "title,year,abstract,authors,venue,publicationDate,externalIds,publicationTypes,openAccessPdf"
 
 
 def semantic_scholar(query, size, offset, years, **opts):

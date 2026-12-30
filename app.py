@@ -25,6 +25,9 @@ ACTIONS = ("plan", "run", "update", "resume", "download", "refresh")
 ERRORS = (ValueError, ApiError, BudgetError, OSError)
 guard = threading.Lock()
 job = {}
+checks = {}
+check_slot = threading.Semaphore(1)
+checks_lock = threading.Lock()
 
 
 @contextmanager
@@ -80,6 +83,7 @@ def visible_summary(summary):
 
 def state(qid, scope=""):
     busy = guard.locked()
+    checking = qid in checks
     recent = recent_queries(scope)
     if qid and qid not in recent and (scope or qid != "original"):
         raise ValueError("检索记录不存在")
@@ -87,6 +91,8 @@ def state(qid, scope=""):
     with Library(cfg) as lib:
         papers = lib.results() if qid else []
         for paper in papers:
+            paper.pop("s2_pdf", None)
+            paper.pop("pdf_hint_url", None)
             if paper["pdf"] == "saved":
                 paper["pdf_filename"] = pdf_name(paper, set())
         total, included, pending = lib.totals() if qid else (0, 0, 0)
@@ -99,26 +105,63 @@ def state(qid, scope=""):
                     history=history, pending=pending, limit=lib.remaining_downloads(len(papers)),
                     targets=lib.get("targets") or {}, summary=visible_summary(lib.get("summary")),
                     retryable=lib.retryable() if qid else [],
-                    candidates=total, included=included,
+                    candidates=total, included=included, checking_pdf=checking,
                     busy=busy or guard.locked(), job=job.copy() if qid and job.get("id") == qid else {})
+
+
+def finish_checks(lib, qid, token, original):
+    """Continue in the request worker, outside the foreground lock."""
+    try:
+        with check_slot:
+            if token.is_set():
+                return
+            lib.log = lambda _: None
+            lib.check_scholar_pdfs(cancel=token)
+            if token.is_set():
+                return
+            summary = dict(original, **lib.counts)
+            if lib.warnings:
+                summary["status"] = "。".join(lib.warnings)
+            with lib.db:
+                # Never replace a later search's summary.
+                lib.db.execute("UPDATE state SET value=? WHERE name='summary' AND value=?",
+                               (dumps(summary), dumps(original)))
+    finally:
+        with checks_lock:
+            if checks.get(qid) is token:
+                del checks[qid]
 
 
 def background(action, cfg, selected):
     def progress(message):
         job["message"] = message
 
+    foreground = True
+    qid = job["id"]
     try:
-        with exclusive(), Library(cfg, log=progress) as lib:
-            lib.run(action, selected)
-            job["message"] = "。".join(lib.warnings)
-            if action == "download":
-                job["message"] = "。".join([f"新下载 {lib.counts['saved']} 篇，失败 {lib.counts['failed']} 篇", *lib.warnings])
+        with Library(cfg, log=progress) as lib:
+            with exclusive():
+                lib.run(action, selected, defer_pdf=True)
+                job["message"] = "。".join(lib.warnings)
+                if action == "download":
+                    job["message"] = "。".join([f"新下载 {lib.counts['saved']} 篇，失败 {lib.counts['failed']} 篇", *lib.warnings])
+            if action in ("ask", "resume", "retry") and lib.scholar_candidates():
+                original = lib.get("summary")
+                token = threading.Event()
+                with checks_lock:
+                    checks[qid] = token
+                foreground = False
+                guard.release()
+                finish_checks(lib, qid, token, original)
     except ERRORS as exc:
-        job["message"] = str(exc)
+        if foreground:
+            job["message"] = str(exc)
     except Exception as exc:
-        job["message"] = "任务中止，错误类型 " + type(exc).__name__
+        if foreground:
+            job["message"] = "任务中止，错误类型 " + type(exc).__name__
     finally:
-        guard.release()
+        if foreground:
+            guard.release()
 
 
 def change(data, scope=""):
@@ -160,6 +203,10 @@ def change(data, scope=""):
             selected = data.get("routes")
             with Library(cfg) as lib:
                 lib.check_retry(selected)
+        if action != "download":
+            with checks_lock:
+                if qid in checks:
+                    checks[qid].set()
         job.clear()
         job.update(id=qid, action=action, message="正在准备…")
         threading.Thread(target=background, args=(action, cfg, selected)).start()

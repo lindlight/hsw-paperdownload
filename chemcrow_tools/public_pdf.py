@@ -62,15 +62,19 @@ def pdf_pool(host, ip):
             yield pool
 
 
-def fetch(url, target, max_mb):
+def fetch(url, target, max_mb, *, probe=False):
     landing = False
     try:
         for _ in range(6):
             host, ip, path = destination(url)
             with pdf_pool(host, ip) as pool:
+                headers = {"Host": host, "User-Agent": "LiteratureAssistant/1.0",
+                           "Accept-Encoding": "identity", "Accept": "application/pdf,text/html"}
+                opts = {}
+                if probe:
+                    opts["timeout"] = urllib3.Timeout(connect=10, read=12)
                 raw = pool.urlopen("GET", path, redirect=False, retries=False, preload_content=False,
-                                   headers={"Host": host, "User-Agent": "LiteratureAssistant/1.0",
-                                            "Accept-Encoding": "identity", "Accept": "application/pdf,text/html"})
+                                   headers=headers, **opts)
                 with requests.Response() as response:
                     response.raw = raw
                     code = raw.status
@@ -91,6 +95,13 @@ def fetch(url, target, max_mb):
                         url = urljoin(url, parser.link)
                         landing = True
                         continue
+                    if probe:
+                        size = raw.headers.get("Content-Length", "")
+                        if size.isdigit() and int(size) > max_mb * 1024**2:
+                            raise ApiError("文件超出大小限制")
+                        if b"%PDF-" not in raw.read(1024, decode_content=False):
+                            raise ApiError("未检测到 PDF 文件头")
+                        return
                     providers.save_content(response, target, max_mb)
                     return
         raise ApiError("全文跳转次数过多")

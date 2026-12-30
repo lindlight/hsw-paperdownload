@@ -112,12 +112,12 @@ class LitSearch:
         return search, papers, next_cursor
 
     @staticmethod
-    def download(pmcid, target, max_mb, *, log=None):
+    def archive_pdf(pmcid, *, log=None, probe=False):
         # Do not fetch model- or metadata-provided URLs. PMC versions can skip .1.
         if not re.fullmatch(r"PMC[1-9]\d{0,11}", pmcid):
             raise ApiError("无效的 PMC 文献编号")
         proxy = os.getenv("PMC_HTTPS_PROXY")
-        opts = {"allow_redirects": False, "timeout": PMC_TIMEOUT}
+        opts = {"allow_redirects": False, "timeout": (10, 12) if probe else PMC_TIMEOUT}
         if proxy:
             opts["proxies"] = {"https": proxy}
         def listing():
@@ -125,7 +125,7 @@ class LitSearch:
                                    params={"list-type": 2, "prefix": pmcid + "."}, **opts) as response:
                 return response.content
 
-        content = providers.retry_read(listing, log=log)
+        content = listing() if probe else providers.retry_read(listing, log=log)
         try:
             root = ET.fromstring(content)
         except (ET.ParseError, ValueError, LookupError):
@@ -137,7 +137,11 @@ class LitSearch:
                 versions[int(match[1])] = node.text
         if not versions:
             raise ApiError("PMC 公开归档中没有此文的 PDF")
-        url = ARCHIVE + versions[max(versions)]
+        return ARCHIVE + versions[max(versions)], opts
+
+    @staticmethod
+    def download(pmcid, target, max_mb, *, log=None):
+        url, opts = LitSearch.archive_pdf(pmcid, log=log)
 
         def fetch_pdf():
             response = providers.request("ChemCrow · PMC PDF", "GET", url, stream=True, **opts)
