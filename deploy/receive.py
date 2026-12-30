@@ -60,7 +60,12 @@ def deploy(stage):
     backup = stage / "backup"
     backup.mkdir()
     with (ROOT / "data/job.lock").open("a+b") as lock:
-        subprocess.run(["flock", "-w", "900", str(lock.fileno())], pass_fds=[lock.fileno()], check=True)
+        acquired = subprocess.run(["flock", "-w", "900", "-E", "75", str(lock.fileno())],
+                                  pass_fds=[lock.fileno()])
+        if acquired.returncode == 75:
+            print("DEPLOY_BUSY: data/job.lock", file=sys.stderr)
+            sys.exit(75)
+        acquired.check_returncode()
         moved = []
         try:
             for name in files:

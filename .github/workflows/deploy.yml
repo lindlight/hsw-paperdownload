@@ -29,7 +29,8 @@ jobs:
     needs: test
     if: github.ref == 'refs/heads/main' && vars.DEPLOY_ENABLED == 'true'
     runs-on: ubuntu-24.04
-    timeout-minutes: 25
+    # Three 15-minute lock waits, plus uploads, restart and health check.
+    timeout-minutes: 55
     concurrency:
       group: production
       cancel-in-progress: false
@@ -58,11 +59,4 @@ jobs:
           if [[ -f batch_export.py ]]; then extra+=(batch_export.py); fi
           git archive --format=zip -o "$RUNNER_TEMP/app.zip" HEAD -- \
             app.py library.py providers.py settings.py requirements.txt web chemcrow_tools "${extra[@]}"
-          latest=$(gh api "repos/$GITHUB_REPOSITORY/commits/main" --jq .sha)
-          if [[ "$latest" != "$GITHUB_SHA" ]]; then
-            echo "A newer main commit is available. Skipping this revision."
-            exit 0
-          fi
-          ssh -T -o BatchMode=yes -o StrictHostKeyChecking=yes -o IdentitiesOnly=yes \
-            -o UserKnownHostsFile="$hosts" -o ConnectTimeout=20 -o ServerAliveInterval=15 \
-            -i "$key" -p "$DEPLOY_PORT" "hsw@$DEPLOY_HOST" "deploy $GITHUB_SHA" < "$RUNNER_TEMP/app.zip"
+          python3 -u deploy/send.py
