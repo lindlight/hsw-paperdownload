@@ -1,0 +1,53 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>文献助手</title>
+<link rel="stylesheet" href="/style.css">
+<script src="/ui.js" defer></script>
+</head>
+<body>
+<header>
+  <button id="home"><span class="book" aria-hidden="true"></span>文献助手</button>
+  <div class="history">
+    <button id="history" aria-expanded="false" aria-controls="recent"><span class="clock" aria-hidden="true"></span>历史记录</button>
+    <div id="recent" hidden></div>
+  </div>
+</header>
+<main>
+  <section id="search">
+    <h1>想找什么文献？</h1>
+    <form>
+      <textarea id="question" aria-label="文献需求" required maxlength="4000" rows="3" placeholder="描述你的研究问题，也可以写明年份、方法或希望找到的论文类型…"></textarea>
+      <div class="controls">
+        <span class="hint">Enter 发送 <i></i> Shift + Enter 换行</span>
+        <button class="primary" id="ask" type="submit">检索文献 <span aria-hidden="true">↑</span></button>
+      </div>
+    </form>
+    <div class="examples">
+      <span>试试</span>
+      <button>给我十篇近五年的光氧化还原催化综述</button>
+      <button>找50篇机器学习预测材料性能的论文，精选10篇</button>
+      <button>钠离子电池正极材料</button>
+    </div>
+  </section>
+  <div id="notice" role="status"></div>
+  <div id="retryRoutes" hidden aria-label="重试未完成的检索渠道"></div>
+  <section id="results" hidden>
+    <p id="summary"></p>
+    <div class="toolbar">
+      <h2 id="count"></h2>
+      <div class="batch">
+        <label><input id="all" type="checkbox"><span id="selectText">全选可下载</span></label>
+        <button id="download" class="primary" disabled>批量下载 PDF</button>
+      </div>
+      <p id="limit"></p>
+    </div>
+    <div id="archive"></div>
+    <div id="papers"></div>
+    <button id="resume" hidden>继续筛选</button>
+  </section>
+</main>
+</body>
+</html>

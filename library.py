@@ -1,0 +1,753 @@
+import json
+import re
+import sqlite3
+import time
+import unicodedata
+from concurrent.futures import ThreadPoolExecutor
+from datetime import date, datetime, timedelta
+from math import ceil
+from pathlib import Path
+
+import providers
+import chemcrow_tools as cc
+from chemcrow_tools import LitSearch, sources, fulltext
+from providers import ApiError, BudgetError
+from settings import DATA, digest
+
+SCHEMA = """
+CREATE TABLE IF NOT EXISTS records(
+ id TEXT PRIMARY KEY, doi TEXT, stage TEXT NOT NULL, paper TEXT, sources TEXT,
+ version TEXT, reason TEXT, evidence TEXT, pdf TEXT, error TEXT, manual INTEGER DEFAULT 0
+);
+CREATE UNIQUE INDEX IF NOT EXISTS unique_doi ON records(doi) WHERE doi <> '';
+CREATE TABLE IF NOT EXISTS state(name TEXT PRIMARY KEY, value TEXT);
+CREATE TABLE IF NOT EXISTS history(time TEXT, action TEXT, detail TEXT);
+"""
+
+
+def dumps(obj):
+    return json.dumps(obj, ensure_ascii=False)
+
+
+def today():
+    return date.today().isoformat()
+
+
+def chinese_count(value):
+    if value.isdecimal():
+        return int(value)
+    digits = "零一二三四五六七八九"
+    units = {"十": 10, "百": 100, "千": 1000}
+    total = digit = 0
+    for char in value.replace("两", "二").replace("〇", "零"):
+        if char in units:
+            total += (digit or 1) * units[char]
+            digit = 0
+        else:
+            digit = digits.index(char)
+    return total + digit
+
+
+def requested_counts(question, plan):
+    # Explicit 篇 counts take precedence over model guesses for simple requests.
+    text = unicodedata.normalize("NFKC", question)
+    matches = list(re.finditer(r"(\d+|[零〇一二两三四五六七八九十百千]+)\s*篇", text))
+    count = plan.get("count", 0)
+    pool = plan.get("candidate_count", 0)
+    if len(matches) == 1 and not pool:
+        count = chinese_count(matches[0][1])
+    elif len(matches) == 2:
+        first, second = (chinese_count(m[1]) for m in matches)
+        between = text[matches[0].end():matches[1].start()]
+        if re.search(r"挑|选|最后|最终|返回|推荐|精选|筛出|保留", between):
+            pool, count = first, second
+    if pool and count > pool:
+        raise ValueError("要求返回的篇数超过候选数量，请调整需求")
+    return count, pool
+
+
+def verify_decision(item, abstract):
+    if not item:
+        return "review", "模型未返回唯一判断", ""
+    decision = item.get("decision")
+    reason = item.get("reason")
+    quote = item.get("evidence")
+    if decision not in ("include", "exclude", "review") or not isinstance(reason, str) or not reason.strip():
+        return "review", "模型判断格式不完整", ""
+    if not isinstance(quote, str) or len(quote.strip()) < 8 or quote.strip() not in abstract:
+        return "review", "摘要引文未通过逐字核对，请人工判断", ""
+    return decision, reason, quote.strip()
+
+
+class Library:
+    def __init__(self, cfg, root=DATA, log=print):
+        self.cfg = cfg
+        self.research = cfg["research"]
+        self.search = cfg["search"]
+        self.chem = cfg["chemcrow"]
+        self.multi_source = cfg.get("fulltext", {}).get("multi_source", True)
+        self.network = sources.SearchNetwork(log)
+        self.literature = LitSearch(cfg["model"], log=log, network=self.network)
+        self.failed_routes = set()
+        self.new_includes = []
+        self.last_semantic = None
+        self.limits = cfg["limits"]
+        self.log = log
+        self.warnings = []
+        self.paused_providers = set()
+        self.version = digest([self.research, cfg["model"], providers.SCREEN])
+        self.plan_key = "plan:" + digest([self.research, cfg["model"], providers.PLAN])
+        self.window_key = "last:" + digest([self.version, {k: v for k, v in self.search.items() if k != "default_count"}])
+        self.folder = Path(root) / digest(self.research["name"].strip())[:16]
+        self.pdf_dir = self.folder / "pdf"
+        self.pdf_dir.mkdir(parents=True, exist_ok=True)
+        self.db = sqlite3.connect(self.folder / "library.sqlite", timeout=10)
+        self.db.row_factory = sqlite3.Row
+        self.db.executescript(SCHEMA)
+        self.usage = sqlite3.connect(Path(root) / "usage.sqlite", timeout=10)
+        self.usage.execute("CREATE TABLE IF NOT EXISTS usage(day TEXT PRIMARY KEY, n INTEGER)")
+        self.counts = dict(rounds=0, openalex=0, model=0, chemcrow=0, chemcrow_hits=0,
+                           source_hits={}, downloads=0, new=0, include=0, review=0, exclude=0, saved=0, failed=0)
+        self.budget = {key: self.limits[field] for key, field in (
+            ("rounds", "max_rounds"), ("openalex", "openalex_per_run"), ("model", "model_per_run")
+        ) if self.limits[field] != "auto"}
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *args):
+        self.db.close()
+        self.usage.close()
+
+    def get(self, name):
+        row = self.db.execute("SELECT value FROM state WHERE name=?", (name,)).fetchone()
+        return json.loads(row[0]) if row else None
+
+    def put(self, name, value):
+        with self.db:
+            self.db.execute("INSERT OR REPLACE INTO state VALUES(?,?)", (name, dumps(value)))
+
+    def used(self):
+        row = self.usage.execute("SELECT n FROM usage WHERE day=?", (today(),)).fetchone()
+        return row[0] if row else 0
+
+    def limit(self, name, automatic):
+        value = self.limits[name]
+        return automatic if value == "auto" else value
+
+    def reserve(self, service):
+        cap = self.limit(service + "_per_run", float("inf"))
+        if self.counts[service] >= cap:
+            raise BudgetError(f"{service} 本次请求已达上限")
+        if service == "openalex":
+            with self.usage:
+                self.usage.execute("BEGIN IMMEDIATE")
+                if self.used() >= self.limit("openalex_per_day", float("inf")):
+                    raise BudgetError("本项目今日 OpenAlex 请求已达上限")
+                self.usage.execute("INSERT INTO usage VALUES(?,1) ON CONFLICT(day) DO UPDATE SET n=n+1", (today(),))
+        elif service == "model" and self.limits.get("model_per_day", "auto") != "auto":
+            with self.usage:
+                self.usage.execute("BEGIN IMMEDIATE")
+                self.usage.execute("CREATE TABLE IF NOT EXISTS model_usage(day TEXT PRIMARY KEY, n INTEGER)")
+                day = today()
+                row = self.usage.execute("SELECT n FROM model_usage WHERE day=?", (day,)).fetchone()
+                if (row[0] if row else 0) >= self.limits["model_per_day"]:
+                    raise BudgetError("本项目今日模型请求已达上限")
+                self.usage.execute("INSERT INTO model_usage VALUES(?,1) ON CONFLICT(day) DO UPDATE SET n=n+1", (day,))
+        self.counts[service] += 1
+
+    def openalex_read(self, operation, *args, semantic=False):
+        def fetch():
+            self.reserve("openalex")
+            if semantic:
+                if self.last_semantic is not None:
+                    delay = self.last_semantic + 1.05 - time.monotonic()
+                    if delay > 0:
+                        time.sleep(delay)
+                self.last_semantic = time.monotonic()
+            return operation(*args)
+
+        def allowed():
+            return (self.counts["openalex"] < self.limit("openalex_per_run", float("inf"))
+                    and self.used() < self.limit("openalex_per_day", float("inf")))
+
+        return providers.retry_read(fetch, log=self.log, can_retry=allowed)
+
+    def model_result(self, prompt, data):
+        # Query storage identifiers are local metadata, not part of the model input.
+        if self.research["name"].startswith("检索 · "):
+            if prompt == providers.PLAN:
+                data = dict(data, name="文献检索")
+            else:
+                data = dict(data, criteria=dict(data["criteria"], name="文献检索"))
+        planning = prompt == providers.PLAN
+        stage = "生成检索式" if planning else "摘要精筛"
+        recovery = "可点击「检索文献」重试" if planning else "已保留候选，可继续筛选"
+        self.reserve("model")
+        try:
+            return providers.chat(self.cfg["model"], prompt, data)
+        except providers.ModelOutputError as exc:
+            if self.counts["model"] >= self.limit("model_per_run", float("inf")):
+                raise ApiError(f"{stage}失败（{exc}），已达本次模型调用上限。{recovery}") from None
+            self.log(f"{stage}时{exc}，正在重试一次…")
+        self.reserve("model")
+        try:
+            return providers.chat(self.cfg["model"], prompt, data, retry=True)
+        except providers.ModelOutputError as exc:
+            raise ApiError(f"{stage}失败（重试后{exc}）。{recovery}") from None
+
+    def plan(self):
+        plan = self.get(self.plan_key)
+        generated = plan is None
+        if generated:
+            self.log("扩展专业术语，生成检索式")
+            plan = self.model_result(providers.PLAN, dict(self.research, current_year=date.today().year))
+            for field in ("year_from", "year_to", "count", "candidate_count"):
+                if type(plan.get(field)) is not int or plan[field] < 0:
+                    plan[field] = 0
+            if plan["year_from"] > (plan["year_to"] or date.today().year):
+                raise ApiError("年份范围无效，请在需求中写明起止年份")
+            plan["count"], plan["candidate_count"] = requested_counts(self.research["question"], plan)
+        text = plan["semantic"].strip()
+        limit = providers.SEMANTIC_MAX_CHARS
+        if len(text) > limit:
+            # Prefer a complete final word, even for previously cached descriptions.
+            boundary = text.rfind(" ", 0, limit + 1)
+            text = text[:boundary if boundary > 0 else limit].rstrip()
+        if generated or text != plan["semantic"]:
+            plan["semantic"] = text
+            self.put(self.plan_key, plan)
+        return plan
+
+    def ingest(self, paper, source, *, merge_only=False):
+        if paper["doi"]:
+            paper["doi"] = sources.doi(paper["doi"])
+        row = self.db.execute("SELECT * FROM records WHERE id=? OR (doi<>'' AND doi=?) ORDER BY id=? DESC LIMIT 1",
+                              (paper["id"], paper["doi"], paper["id"])).fetchone()
+        if row and row["stage"] == "exclude" and (row["manual"] or row["version"] == self.version):
+            return
+        if row and row["paper"]:
+            hits = json.loads(row["sources"])
+            if source not in hits:
+                hits.append(source)
+            old = json.loads(row["paper"])
+            if not old["abstract"] and paper["abstract"]:
+                old["abstract"] = paper["abstract"]
+            status = row["pdf"]
+            for attr in ("pmcid", "pmid", "s2_id", "epmc_ref", "pmc_pdf", "preprint"):
+                if paper.get(attr) and not old.get(attr):
+                    old[attr] = paper[attr]
+            if old.get("pmc_pdf") and status == "missing":
+                status = "ready"
+            if paper["id"].startswith("W") and not old["id"].startswith("W"):
+                old["openalex_id"] = paper["id"]
+            if paper["available"] and paper["id"] in (old["id"], old.get("openalex_id")):
+                old["available"] = True
+                if status == "missing":
+                    status = "ready"
+            self.db.execute("UPDATE records SET sources=?,paper=?,pdf=? WHERE id=?",
+                            (dumps(hits), dumps(old), status, row["id"]))
+            return
+        if merge_only:
+            return
+        if row:
+            self.db.execute("DELETE FROM records WHERE id=?", (row["id"],))
+        self.db.execute("""INSERT INTO records(id,doi,stage,paper,sources,version,pdf)
+                           VALUES(?,?,'pending',?,?,?,?)""",
+                        (paper["id"], paper["doi"], dumps(paper), dumps([source]), self.version,
+                         "ready" if paper["available"] or paper.get("pmc_pdf") else "missing"))
+        self.counts["new"] += 1
+        return not row
+
+    def totals(self):
+        row = self.db.execute("""SELECT COUNT(*), COUNT(*) FILTER (WHERE stage='include'),
+                              COUNT(*) FILTER (WHERE stage='pending') FROM records""").fetchone()
+        return tuple(row)
+
+    def store_round(self, batches, since, years, pool, pages, cursor_key):
+        # Alternate sources for small pools and keep duplicate download options even at the cap.
+        total = self.totals()[0]
+        with self.db:
+            for i in range(max((len(rows) for rows, _ in batches), default=0)):
+                for rows, source in batches:
+                    if i >= len(rows):
+                        continue
+                    paper = rows[i]
+                    if years and (not paper.get("year") or not years[0] <= paper["year"] <= years[1]):
+                        continue
+                    if since and paper["date"] and paper["date"] < since.isoformat():
+                        continue
+                    if self.ingest(paper, source, merge_only=bool(pool and total >= pool)):
+                        total += 1
+            if cursor_key:
+                self.db.execute("INSERT OR REPLACE INTO state VALUES(?,?)", (cursor_key, dumps(pages)))
+        return total
+
+    def literature_query(self, pages):
+        search = pages.get("lit_query")
+        if search:
+            return search
+        if self.counts["model"] + 1 >= self.limit("model_per_run", float("inf")):
+            raise BudgetError("预留模型调用用于摘要精筛")
+        self.reserve("model")
+        try:
+            search = cc.scholar2result_llm(self.cfg["model"], self.research["question"])
+        except providers.ModelOutputError:
+            # Reuse the model's topic expansion without an unbudgeted third call.
+            terms = (self.get(self.plan_key) or {}).get("terms", [])
+            fallback = next((s.strip() for s in terms if re.fullmatch(r"[A-Za-z0-9 +./-]{3,100}", s)
+                             and len(s.split()) >= 2), None)
+            if not fallback:
+                raise
+            self.warnings.append("ChemCrow 独立检索词格式异常，已复用检索方案中的英文术语")
+            search = fallback
+        pages["lit_query"] = search
+        return search
+
+    def retryable(self):
+        """Only permit the query's failed routes. Older runs saved warnings as text."""
+        summary = self.get("summary") or {}
+        if not summary or not self.get(self.plan_key):
+            return []
+        enabled = [s for s in ("keyword", "semantic") if self.search[s + "_limit"]]
+        if self.chem["enabled"]:
+            enabled.extend(s for s in self.chem["sources"] if s != "semantic_scholar" or sources.s2_key())
+        failed = summary.get("failed_routes")
+        if failed is None:
+            status = summary.get("status", "")
+            labels = {"keyword": "关键词", "semantic": "语义", **sources.NAMES}
+            failed = [s for s, label in labels.items() if label + "检索未完成" in status
+                      or label + " 检索未完成" in status]
+        return [s for s in enabled if s in failed]
+
+    def check_retry(self, selected):
+        failed = self.retryable()
+        if (not isinstance(selected, list) or not selected or any(s not in failed for s in selected)):
+            raise ValueError("请选择上次检索失败且已启用的渠道")
+        return set(selected)
+
+    def literature_batches(self, active, pages, size, years):
+        # Only network reads run in workers. SQLite and progress checkpoints stay on the main thread.
+        routes = [s for s in self.chem["sources"] if s in active]
+        progress = pages.setdefault("literature", {})
+        query = self.literature_query(pages)
+
+        def fetch(s):
+            cursor = progress.get(s, {}).get("cursor", "*" if s == "europepmc" else 0)
+            if s == "europepmc":
+                return self.literature.run(self.research["question"], search=query,
+                                           size=size, cursor=cursor, years=years)[1:]
+            return sources.page(s, query, size, cursor, years, self.log, network=self.network)
+
+        batches = []
+        with ThreadPoolExecutor(max_workers=1 if self.network.serial.is_set() else len(routes)) as executor:
+            futures = {s: executor.submit(fetch, s) for s in routes}
+            for s in routes:
+                self.counts["chemcrow"] += 1
+                try:
+                    rows, nxt = futures[s].result()
+                except ApiError as exc:
+                    self.failed_routes.add(s)
+                    self.warnings.append(f"ChemCrow · {sources.NAMES[s]} 检索未完成（{exc}）")
+                    active.discard(s)
+                    continue
+                self.failed_routes.discard(s)
+                step = progress.get(s, {}).get("step", 0) + 1
+                progress[s] = dict(cursor=nxt, step=step)
+                if not nxt or step >= self.chem["max_pages"]:
+                    active.discard(s)
+                self.counts["chemcrow_hits"] += len(rows)
+                hits = self.counts["source_hits"]
+                hits[s] = hits.get(s, 0) + len(rows)
+                batches.append((rows, {"route": "chemcrow" if s == "europepmc" else s, "query": query}))
+        return batches
+
+    def retrieve(self, incremental, conversational=False, retry_routes=None):
+        plan = self.plan()
+        last = self.get(self.window_key) if incremental else None
+        since = date.fromisoformat(last) - timedelta(days=self.search["overlap_days"]) if last else None
+        bounds = plan if conversational else self.search
+        start = max(bounds.get("year_from", 0), since.year if since else 0)
+        end = bounds.get("year_to") or date.today().year
+        if start > end:
+            self.log("增量日期已超出设定年份")
+            return
+
+        target = plan.get("count", 0) if conversational else 0
+        pool = plan.get("candidate_count", 0) if conversational else 0
+        if conversational and not target:
+            target = self.search["default_count"]
+            if pool:
+                target = min(target, pool)
+        sizes = dict(keyword=self.search["keyword_limit"], semantic=self.search["semantic_limit"])
+        if self.limits["max_rounds"] == "auto" and (target or pool):
+            for route in sizes:
+                sizes[route] = min(sizes[route], pool or target)
+        filters = ["is_retracted:false"]
+        if start or bounds.get("year_to"):
+            filters.append(f"publication_year:{start or ''}-{end}")
+        years = (start, end) if conversational and (start or bounds.get("year_to")) else None
+        if conversational:
+            filters.append("has_abstract:true")
+            self.put("targets", {"count": target, "pool": pool})
+            self.screen()
+
+        # Keep page size stable across calls so numbered pages never skip records.
+        paging = dict(self.search, keyword_limit=sizes["keyword"], semantic_limit=sizes["semantic"])
+        paging.pop("default_count", None)
+        cursor_key = "pages:" + digest([self.plan_key, paging]) if target or pool else None
+        pages = (self.get(cursor_key) or {}) if cursor_key else {}
+        if conversational:
+            self.counts["cursor_key"] = cursor_key
+            if retry_routes and (not pages or self.get("summary").get("cursor_key", cursor_key) != cursor_key):
+                raise ValueError("检索配置或分页已改变，请重新检索")
+        routes = {"keyword": "search", "semantic": "search.semantic"}
+        # OpenAlex's numbered pages have separate result windows for the two routes.
+        windows = {"keyword": 10000, "semantic": 50}
+        available = {route: ceil(windows[route] / size) - pages.get(route, 1) + 1
+                     for route, size in sizes.items() if size}
+        active = {route for route, remaining in available.items() if remaining > 0}
+        # Old PMC-only cursors were generated with stricter filters. Start the new query at page one.
+        progress = pages.setdefault("literature", {})
+        if self.chem["enabled"]:
+            for s in self.chem["sources"]:
+                if s == "semantic_scholar" and not sources.s2_key():
+                    continue
+                state = progress.get(s, {})
+                left = self.chem["max_pages"] - state.get("step", 0)
+                if left > 0 and state.get("cursor", True):
+                    active.add(s)
+                    available[s] = left
+        rounds = self.limit("max_rounds", max(available.values())) if target or pool else 1
+        if retry_routes:
+            # Failed requests never advance their saved page/cursor. Replay that page only.
+            if not retry_routes.issubset(active):
+                raise ValueError("失败渠道的分页已失效，请重新检索")
+            active = retry_routes.copy()
+            rounds = 1
+            self.network.serial.set()
+        previous_pages = {}
+        total, included, _ = self.totals()
+        stop = "" if active else "已到达 OpenAlex 分页范围末尾"
+        for number in range(1, rounds + 1):
+            # Existing projects can add one missing literature route on explicit resubmission.
+            if not retry_routes and not pool and target and included >= target:
+                active = {s for s in active if s not in routes and s not in progress}
+                if not active:
+                    break
+            elif not retry_routes and pool and total >= pool:
+                break
+            if not active:
+                stop = "没有更多可用的检索结果"
+                break
+            if conversational and self.counts["model"] >= self.limit("model_per_run", float("inf")):
+                stop = "已达本次模型调用上限"
+                break
+            self.counts["rounds"] = number
+            batches = []
+            for route, field in routes.items():
+                if route not in active or (not retry_routes and pool and total >= pool):
+                    continue
+                size = sizes[route]
+                page = pages.get(route, 1)
+                current_filters = filters.copy()
+                if since and route == "keyword":
+                    current_filters.append(f"from_publication_date:{since}")
+                params = {field: plan[route], "filter": ",".join(current_filters), "per_page": size, "page": page}
+                label = "关键词" if route == "keyword" else "语义"
+                self.log(f"第 {number} 轮 · {label}检索第 {page} 页 · 已纳入 {included} 篇")
+                try:
+                    results = self.openalex_read(providers.works, params, semantic=route == "semantic")
+                except BudgetError as exc:
+                    if not conversational:
+                        self.store_round(batches, since, years, pool, pages, cursor_key)
+                        raise
+                    stop = str(exc)
+                    active.difference_update(routes)
+                    break
+                except ApiError as exc:
+                    if not conversational:
+                        self.store_round(batches, since, years, pool, pages, cursor_key)
+                        raise
+                    self.failed_routes.add(route)
+                    self.warnings.append(f"{label}检索未完成（{exc}）")
+                    active.discard(route)
+                    if "HTTP 401" in str(exc) or "HTTP 403" in str(exc):
+                        stop = "请检查 OpenAlex 密钥与权限"
+                        active.difference_update(routes)
+                        break
+                    continue
+
+                self.failed_routes.discard(route)
+                ids = tuple(p["id"] for p in results)
+                if ids and previous_pages.get(route) == ids:
+                    self.warnings.append(f"{label}检索连续两页相同，已停止该路翻页")
+                    active.discard(route)
+                    continue
+                previous_pages[route] = ids
+                pages[route] = page + 1
+                source = {"route": route, "query": plan[route]}
+                batches.append((results[:size], source))
+                if len(results) < size or size * page >= windows[route]:
+                    active.discard(route)
+
+            extra = active.difference(routes)
+            if extra:
+                self.log(f"第 {number} 轮 · 联合检索 " + "、".join(sources.NAMES[s] for s in sorted(extra)))
+                size = min(self.chem["page_size"], pool or target or self.chem["page_size"])
+                try:
+                    lit = self.literature_batches(active, pages, size, years)
+                    if lit:
+                        batches.insert(1, lit[0])
+                        batches.extend(lit[1:])
+                except (ApiError, BudgetError) as exc:
+                    self.failed_routes.update(extra)
+                    self.warnings.append(f"ChemCrow 检索未完成（{exc}）")
+                    active.difference_update(extra)
+                if stop and active.intersection(extra):
+                    self.warnings.append(stop)
+                    stop = ""
+            self.store_round(batches, since, years, pool, pages, cursor_key)
+            if conversational:
+                self.screen()
+            total, included, _ = self.totals()
+            if stop:
+                break
+            if not active:
+                stop = "没有更多可用的检索结果"
+                break
+
+        if pool and total < pool:
+            self.warnings.append(f"候选不足 {pool} 篇，实际获得 {total} 篇")
+        if target and included < target:
+            self.warnings.append(f"目标 {target} 篇，符合条件 {included} 篇")
+        if (pool and total < pool) or (not pool and included < target):
+            self.warnings.append("本次仅重试失败页" if retry_routes else stop or "已达最大检索轮次")
+        elif stop and not target and not pool and stop != "没有更多可用的检索结果":
+            self.warnings.append(stop)
+        if not self.warnings:
+            self.put(self.window_key, today())
+
+    def decide(self, wid, decision, reason="", quote="", manual=False, score=None):
+        if decision not in ("include", "exclude", "review"):
+            raise ValueError("无效筛选操作")
+        with self.db:
+            result = self.db.execute("""UPDATE records SET stage=?,reason=?,evidence=?,manual=?,version=?
+                                     WHERE id=? AND stage IN ('pending','review')""",
+                                     (decision, reason, quote, int(manual), self.version, wid))
+            if not result.rowcount:
+                raise ValueError("记录已处理或不存在")
+            if decision == "include" and type(score) in (int, float) and 0 <= score <= 100:
+                self.db.execute("UPDATE records SET paper=json_set(paper,'$.score',?) WHERE id=?", (score, wid))
+            if decision == "exclude":
+                self.db.execute("""UPDATE records SET paper=NULL,sources=NULL,reason=NULL,evidence=NULL,pdf=NULL
+                                   WHERE id=?""", (wid,))
+        self.counts[decision] += 1
+        if decision == "include":
+            self.new_includes.append(wid)
+
+    def screen(self):
+        batch_size = self.search["batch_size"]
+        while True:
+            rows = self.db.execute("SELECT paper FROM records WHERE stage='pending' ORDER BY rowid LIMIT ?",
+                                   (batch_size,)).fetchall()
+            if not rows:
+                return
+            batch = []
+            for row in rows:
+                paper = json.loads(row[0])
+                if not paper["abstract"].strip():
+                    self.decide(paper["id"], "review", "缺少摘要，请人工判断")
+                else:
+                    batch.append({k: paper.get(k) for k in ("id", "title", "year", "journal", "abstract")})
+            if not batch:
+                continue
+            self.log(f"去重后 {self.totals()[0]} 篇，正在精筛 {len(batch)} 篇摘要")
+            result = self.model_result(providers.SCREEN, {"criteria": self.research, "papers": batch})
+            items = result["results"]
+            for paper in batch:
+                matches = [i for i in items if isinstance(i, dict) and i.get("id") == paper["id"]]
+                item = matches[0] if len(matches) == 1 else None
+                self.decide(paper["id"], *verify_decision(item, paper["abstract"]), score=(item or {}).get("score"))
+
+    def check_content(self, ids):
+        mapped = {r["id"]: r["openalex_id"] for r in self.records() if r.get("openalex_id")}
+        by_openalex = {mapped.get(i, i): i for i in ids if i.startswith("W") or i in mapped}
+        ids = list(by_openalex)
+        for offset in range(0, len(ids), 100):
+            group = ids[offset:offset + 100]
+            results = self.openalex_read(providers.works,
+                                         {"filter": "ids.openalex:" + "|".join(group), "per_page": len(group)})
+            with self.db:
+                for paper in results:
+                    if paper["id"] not in group:
+                        continue
+                    row = self.db.execute("SELECT paper,pdf FROM records WHERE id=? AND stage='include'",
+                                          (by_openalex[paper["id"]],)).fetchone()
+                    if not row:
+                        continue
+                    old = json.loads(row["paper"])
+                    status = row["pdf"]
+                    if paper["available"]:
+                        old["available"] = True
+                        if status == "missing":
+                            status = "ready"
+                    self.db.execute("UPDATE records SET paper=?,pdf=? WHERE id=?",
+                                    (dumps(old), status, by_openalex[paper["id"]]))
+
+    def refresh(self):
+        rows = self.db.execute("""SELECT id FROM records WHERE stage='include' AND
+                                pdf='missing'
+                                ORDER BY id<=?,id LIMIT 100""", (self.get("refresh_cursor") or "",)).fetchall()
+        if rows:
+            self.check_content([row[0] for row in rows])
+            self.put("refresh_cursor", rows[-1][0])
+            self.log(f"已补查 {len(rows)} 篇全文状态")
+
+    def file_path(self, wid):
+        return self.pdf_dir / (wid + ".pdf")
+
+    def openalex_file(self, paper, target):
+        wid = paper.get("openalex_id") or paper["id"]
+        if not re.fullmatch(r"W\d+", wid):
+            doi = sources.doi(paper.get("doi"))
+            if not doi or any(ch in doi for ch in ",|!"):
+                raise ApiError("没有可用于 OpenAlex 查找的 DOI")
+            rows = self.openalex_read(providers.works, {"filter": "doi:https://doi.org/" + doi, "per_page": 1})
+            match = next((r for r in rows if r["doi"] == doi), None)
+            if not match or not match["available"]:
+                raise ApiError("OpenAlex 未提供 PDF")
+            wid = match["id"]
+            with self.db:
+                self.db.execute("""UPDATE records SET paper=json_set(paper,'$.openalex_id',?,
+                                 '$.available',json(?)) WHERE id=?""",
+                                (wid, dumps(match["available"]), paper["id"]))
+        self.openalex_read(providers.download, wid, target, self.limits["pdf_mb"])
+        return "OpenAlex"
+
+    def fetch_file(self, paper, target):
+        def from_openalex():
+            return self.openalex_file(paper, target)
+        if not self.multi_source:
+            return from_openalex()
+        return fulltext.Resolver(self.log, self.limits["pdf_mb"], self.paused_providers).download(
+            paper, target, from_openalex)
+
+    def download(self, selected=None):
+        records = {p["id"]: p for p in self.results()}
+        if selected is None:
+            cursor = self.get("download_cursor") or ""
+            papers = [p for p in records.values() if p["pdf"] != "missing"]
+            papers.sort(key=lambda p: (p["pdf"] == "failed", p["id"] <= cursor, p["id"]))
+            selected = [p["id"] for p in papers if not self.file_path(p["id"]).exists()]
+            selected = selected[:self.limit("pdf_per_run", len(selected))]
+        else:
+            selected = self.check_selection(selected)
+        if not selected:
+            return
+        for wid in selected:
+            target = self.file_path(wid)
+            target.parent.mkdir(exist_ok=True)
+            error = ""
+            origin = records[wid].get("pdf_source")
+            if not target.exists():
+                self.counts["downloads"] += 1
+                self.log(f"下载 {wid} · PDF")
+                try:
+                    origin = self.fetch_file(records[wid], target)
+                except (ApiError, BudgetError, OSError) as exc:
+                    error = str(exc)
+                    self.counts["failed"] += 1
+                    self.log(error)
+            status = "failed" if error else "saved"
+            with self.db:
+                self.db.execute("UPDATE records SET pdf=?,error=?,paper=json_set(paper,'$.pdf_source',?) WHERE id=?",
+                                (status, error, origin, wid))
+            self.put("download_cursor", wid)
+            if not error:
+                self.counts["saved"] += 1
+
+    def check_selection(self, selected):
+        if not isinstance(selected, list) or not selected or not all(isinstance(i, str) for i in selected):
+            raise ValueError("请勾选可下载的文献")
+        selected = list(dict.fromkeys(selected))
+        eligible = {p["id"]: p for p in self.results() if p["pdf"] != "missing"}
+        if not set(selected) <= eligible.keys():
+            raise ValueError("所选文献不在当前可下载结果中")
+        needed = [wid for wid in selected if not self.file_path(wid).is_file()]
+        oa = sum(not eligible[wid].get("alternative_pdf") for wid in needed)
+        if len(needed) > self.limit("pdf_per_run", len(needed)) or oa > self.remaining_downloads(oa):
+            raise ValueError("超出本批下载数量或 OpenAlex 调用预算，请调整勾选")
+        return needed
+
+    def remaining_downloads(self, requested):
+        return max(0, min(requested, self.limit("pdf_per_run", requested),
+                          self.limit("openalex_per_run", float("inf")),
+                          self.limit("openalex_per_day", float("inf")) - self.used()))
+
+    def results(self):
+        papers = [p for p in self.records() if p["stage"] == "include"]
+        for p in papers:
+            # Older records may still contain download metadata for the retired format.
+            p.pop("xml", None)
+            p.pop("xml_error", None)
+            p["preprint"] = bool(fulltext.preprint(p))
+            p["alternative_pdf"] = self.multi_source and fulltext.discoverable(p)
+            if not self.multi_source and not p["available"] and p["pdf"] != "saved":
+                p["pdf"] = "missing"
+            if p["alternative_pdf"] and p["pdf"] == "missing":
+                p["pdf"] = "lookup"
+            if p["pdf"] == "saved" and not self.file_path(p["id"]).is_file():
+                p["pdf"] = "ready"
+        papers.sort(key=lambda p: (-p.get("score", -1), -len({s.get("route") for s in p["sources"]}),
+                                   -(p.get("year") or 0), p["id"]))
+        count = (self.get("targets") or self.get(self.plan_key) or {}).get("count")
+        return papers[:count or None]
+
+    def run(self, action, selected=None):
+        status = "已完成"
+        interrupted = False
+        retry_routes = self.check_retry(selected) if action == "retry" else None
+        if action in ("ask", "resume", "retry"):
+            self.failed_routes = set(self.retryable())
+            self.counts["prior_candidates"] = self.totals()[0]
+        try:
+            targets = self.get("targets") or {}
+            if action in ("ask", "retry") or (action == "resume" and any(targets.values())):
+                self.retrieve(False, conversational=True, retry_routes=retry_routes)
+            elif action in ("run", "update", "resume"):
+                if action != "resume":
+                    self.retrieve(action == "update")
+                self.screen()
+            if action == "refresh" or (action == "update" and self.limits["pdf_per_run"]):
+                self.refresh()
+            if action == "plan":
+                self.plan()
+            if action == "download":
+                self.download(selected)
+            if self.warnings:
+                status = "。".join(self.warnings)
+            if self.counts["failed"]:
+                status = f"有 {self.counts['failed']} 篇下载失败，可重试"
+        except Exception as exc:
+            interrupted = True
+            status = str(exc) if isinstance(exc, (ValueError, ApiError, BudgetError, OSError)) else type(exc).__name__
+            raise
+        finally:
+            if action in ("ask", "resume", "retry"):
+                self.put("summary", dict(status=status, interrupted=interrupted, budget=self.budget,
+                                         failed_routes=sorted(self.failed_routes), new_includes=self.new_includes,
+                                         **self.counts))
+            with self.db:
+                detail = dumps(dict(status=status, **self.counts))
+                self.db.execute("INSERT INTO history VALUES(?,?,?)",
+                                (datetime.now().isoformat(timespec="seconds"), action, detail))
+            self.log(f"{status} · OpenAlex {self.counts['openalex']} 次，模型 {self.counts['model']} 次，"
+                     f"纳入 {self.counts['include']}，待复核 {self.counts['review']}，"
+                     f"排除 {self.counts['exclude']}，保存 PDF {self.counts['saved']}")
+
+    def records(self):
+        rows = self.db.execute("SELECT * FROM records WHERE stage<>'exclude' ORDER BY rowid DESC")
+        return [dict(json.loads(row["paper"]), stage=row["stage"], sources=json.loads(row["sources"]),
+                     reason=row["reason"], evidence=row["evidence"], pdf=row["pdf"], error=row["error"],
+                     manual=bool(row["manual"])) for row in rows]

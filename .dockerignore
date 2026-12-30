@@ -1,0 +1,16 @@
+*
+!app.py
+!library.py
+!providers.py
+!chemcrow_tools/
+!chemcrow_tools/__init__.py
+!chemcrow_tools/*.py
+!chemcrow_tools/LICENSE
+!settings.py
+!test_library.py
+!test_chemcrow.py
+!requirements.txt
+!web/
+!web/index.html
+!web/ui.js
+!web/style.css

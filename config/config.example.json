@@ -1,0 +1,51 @@
+{
+  "research": {
+    "name": "示例文献库",
+    "question": "近年钙钛矿太阳能电池的稳定性有哪些进展？",
+    "include": "",
+    "exclude": "",
+    "terms": "",
+    "seeds": ""
+  },
+  "model": {
+    "base_url": "https://dashscope.aliyuncs.com/compatible-mode/v1",
+    "model": "qwen4-max",
+    "key_env": "DASHSCOPE_API_KEY",
+    "extra_body": {
+      "enable_thinking": false,
+      "temperature": 0.3,
+      "response_format": {
+        "type": "json_object"
+      }
+    }
+  },
+  "fulltext": {
+    "multi_source": true
+  },
+  "chemcrow": {
+    "enabled": true,
+    "sources": [
+      "europepmc",
+      "semantic_scholar"
+    ],
+    "page_size": 10,
+    "max_pages": 5
+  },
+  "search": {
+    "default_count": 10,
+    "year_from": 2015,
+    "year_to": 0,
+    "keyword_limit": 10,
+    "semantic_limit": 10,
+    "batch_size": 5,
+    "overlap_days": 14
+  },
+  "limits": {
+    "max_rounds": "auto",
+    "openalex_per_run": "auto",
+    "openalex_per_day": "auto",
+    "model_per_run": "auto",
+    "pdf_per_run": "auto",
+    "pdf_mb": 60
+  }
+}

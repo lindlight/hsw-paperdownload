@@ -1,0 +1,29 @@
+.env
+.env.*
+!.env.example
+data/
+__pycache__/
+.venv/
+*.part
+acs_edge/local.js
+wiley_edge/local.js
+wiley_playwright/local.js
+wiley_playwright_dev/node_modules/
+.npm-wiley-cache/
+
+# Local configuration and deployment
+/config/config.json
+/deploy/*.local.md
+/tmp/
+/undefined/
+/.runtime/
+*.sqlite*
+*.pdf
+*.zip
+node_modules/
+
+# Local batch downloads and handoffs
+/*_20*/
+/*交接*/
+/openalex_chem_2024/
+/Elsevier_retry_*/
