@@ -436,6 +436,106 @@ class Joint(unittest.TestCase):
         self.assertEqual(self.lib.totals(),(2,2,0))
         self.assertIn("补查未完成",self.lib.warnings[0])
 
+    def test_challenge_after_redirect_only_cools_final_pdf_host(self):
+        redirect = MagicMock(status=302, headers={"Location":"https://publisher.example/secret?token=private"})
+        denied = MagicMock(status=403, headers={"cf-mitigated":"challenge"})
+        good = MagicMock(status=200, headers={})
+        good.read.return_value = b"%PDF-1.5"
+        with patch.object(public_pdf.socket, "getaddrinfo", return_value=[(0,0,0,0,("1.1.1.1",443))]) as dns, \
+             patch.object(public_pdf, "pdf_pool") as pool, patch("providers.time.sleep") as sleep:
+            get = pool.return_value.__enter__.return_value.urlopen
+            get.side_effect = [redirect, denied, good, good]
+            self.assertIsNone(fulltext.Availability(5).pdf("Europe PMC", "https://index.example/link"))
+            with self.assertRaises(providers.BrowserChallenge) as exc:
+                providers.retry_read(lambda: public_pdf.fetch("https://PUBLISHER.example./other", self.root/"x", 5))
+            self.assertIn("publisher.example", str(exc.exception))
+            self.assertNotIn("private", str(exc.exception))
+            self.assertEqual(dns.call_count, 2)
+            public_pdf.fetch("https://index.example/other", None, 5, probe=True)
+            self.now = 299
+            with self.assertRaises(providers.BrowserChallenge):
+                public_pdf.fetch("https://publisher.example/other", None, 5, probe=True)
+            self.assertEqual(self.now, 299)
+            self.assertEqual(get.call_count, 3)
+            self.now = 300
+            public_pdf.fetch("https://publisher.example/other", None, 5, probe=True)
+            self.assertEqual(get.call_count, 4)
+            sleep.assert_not_called()
+
+    def test_challenge_falls_back_silently_and_honors_retry_after(self):
+        logs = []
+        self.lib.log = logs.append
+        p = dict(paper(1), epmc_links=["https://blocked.example/a", "https://blocked.example/b"],
+                 oa_pdf_url="https://open.example/c")
+        target = self.root/"result.pdf"
+        with patch.object(public_pdf.socket, "getaddrinfo", return_value=[(0,0,0,0,("1.1.1.1",443))]), \
+             patch.object(public_pdf, "pdf_pool") as pool, \
+             patch("providers.save_content", side_effect=lambda response,path,mb: path.write_bytes(b"verified")):
+            get = pool.return_value.__enter__.return_value.urlopen
+            get.side_effect = [MagicMock(status=403, headers={"cf-mitigated":"challenge","Retry-After":"480"}),
+                               MagicMock(status=200, headers={})]
+            self.assertEqual(self.lib.fetch_file(p, target), "OpenAlex · 开放链接")
+            self.assertEqual(target.read_bytes(), b"verified")
+            self.assertEqual([c.args[1] for c in get.call_args_list], ["/a","/c"])
+            self.assertIn("当前来源受限，正在尝试其他来源", str(logs))
+            self.assertNotIn("403", str(logs))
+            self.assertNotIn("浏览器验证", str(logs))
+            self.now = 301
+            with self.assertRaises(providers.BrowserChallenge):
+                self.pacer.check_pdf("blocked.example")
+            self.pacer.wait("blocked.example")
+            self.assertEqual(self.now, 301)
+            self.now = 480
+            self.pacer.check_pdf("blocked.example")
+
+    def test_plain_403_does_not_skip_other_papers_on_the_same_host(self):
+        good = MagicMock(status=200, headers={})
+        good.read.return_value = b"%PDF-1.5"
+        urls = ["https://example.org/forbidden", "https://example.org/open"]
+        with patch.object(public_pdf.socket, "getaddrinfo", return_value=[(0,0,0,0,("1.1.1.1",443))]), \
+             patch.object(public_pdf, "pdf_pool") as pool:
+            get = pool.return_value.__enter__.return_value.urlopen
+            get.side_effect = [MagicMock(status=403, headers={}), good]
+            hint = fulltext.Availability(5).check({"epmc_links":urls})
+            self.assertEqual(hint["pdf_hint_url"], urls[1])
+            self.assertEqual(get.call_count, 2)
+
+    @patch.dict(os.environ, SEMANTIC_SCHOLAR_API_KEY="")
+    def test_concurrent_challenge_skips_queued_requests_and_keeps_final_errors(self):
+        self.lib.limits.update(openalex_per_run="auto", openalex_per_day="auto")
+        logs = []
+        self.lib.log = logs.append
+        for i in (1, 2):
+            self.lib.ingest(dict(paper(i), epmc_links=[f"https://blocked.example/{i}"]), {"route":"keyword"})
+            self.lib.decide(f"W{i}", "include")
+        barrier = threading.Barrier(2)
+
+        def resolve(*args, **kwargs):
+            barrier.wait(timeout=5)
+            return [(0,0,0,0,("1.1.1.1",443))]
+
+        def fallback(wid, target, mb):
+            if wid == "W2":
+                raise ApiError("OpenAlex 无可用文件")
+            target.write_bytes(b"saved")
+
+        with patch.object(public_pdf.socket, "getaddrinfo", side_effect=resolve), \
+             patch.object(public_pdf, "pdf_pool") as pool, patch.object(fulltext, "epmc_lookup", return_value={}), \
+             patch("providers.download", side_effect=fallback) as download:
+            get = pool.return_value.__enter__.return_value.urlopen
+            get.return_value = MagicMock(status=403, headers={"cf-mitigated":"challenge"})
+            self.lib.run("download", ["W1","W2"])
+            get.assert_called_once()
+            self.assertEqual(download.call_count, 2)
+        files = self.lib.downloadable_results()
+        self.assertEqual(files["W1"]["pdf"], "saved")
+        self.assertFalse(files["W1"]["error"])
+        self.assertEqual(files["W2"]["pdf"], "failed")
+        self.assertIn("浏览器验证", files["W2"]["error"])
+        self.assertIn("OpenAlex 无可用文件", files["W2"]["error"])
+        self.assertNotIn("浏览器验证", str(logs))
+        self.assertNotIn("OpenAlex 无可用文件", str(logs))
+
     def test_probe_validates_file_header_without_saving_body(self):
         raw = MagicMock(status=200,headers={"Content-Type":"application/pdf"})
         with patch.object(public_pdf,"destination",return_value=("example.org","1.1.1.1","/test")), \

@@ -3,7 +3,7 @@ import ipaddress
 import os
 import re
 import socket
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from html.parser import HTMLParser
 from urllib.parse import urljoin, urlsplit
 
@@ -37,6 +37,7 @@ def destination(url):
     if (parts.scheme != "https" or parts.username is not None or parts.port not in (443, None)
             or not re.fullmatch("[A-Za-z0-9.-]+", host) or "." not in host):
         raise ApiError("仅允许公开 HTTPS 全文地址")
+    providers.pacer.check_pdf(host.rstrip("."))
     addresses = [ipaddress.ip_address(info[4][0]) for info in socket.getaddrinfo(host, 443, type=socket.SOCK_STREAM)]
     if not addresses or any(not addr.is_global or addr.is_multicast or addr.is_reserved
                             or getattr(addr, "ipv4_mapped", None) for addr in addresses):
@@ -73,22 +74,29 @@ def fetch(url, target, max_mb, *, probe=False):
                 opts = {}
                 if probe:
                     opts["timeout"] = urllib3.Timeout(connect=10, read=12)
-                providers.pacer.wait(host)
-                raw = pool.urlopen("GET", path, redirect=False, retries=False, preload_content=False,
-                                   headers=headers, **opts)
-                with requests.Response() as response:
-                    response.raw = raw
-                    code = raw.status
-                    delay = providers.retry_after_seconds(raw.headers.get("Retry-After"))
-                    providers.pacer.received(host, code, delay)
+                with ExitStack() as cleanup:
+                    # Every redirect and citation link has its own destination. A queued
+                    # probe or download must see a challenge received by the previous one.
+                    site = host.rstrip(".")
+                    with providers.pacer.pdf_lock(site):
+                        providers.pacer.check_pdf(site)
+                        providers.pacer.wait(site)
+                        raw = pool.urlopen("GET", path, redirect=False, retries=False, preload_content=False,
+                                           headers=headers, **opts)
+                        response = requests.Response()
+                        response.raw = raw
+                        cleanup.enter_context(response)
+                        code = raw.status
+                        delay = providers.retry_after_seconds(raw.headers.get("Retry-After"))
+                        if raw.headers.get("cf-mitigated", "").lower() == "challenge":
+                            providers.pacer.pdf_challenge(site, code, delay)
+                        providers.pacer.received(site, code, delay)
                     if code in (301, 302, 303, 307, 308) and raw.headers.get("Location"):
                         url = urljoin(url, raw.headers["Location"])
                         continue
                     if code in (408, 429, 500, 502, 503, 504):
                         raise TransientError(f"全文 HTTP {code}", delay)
                     if code != 200:
-                        if code == 403 and raw.headers.get("cf-mitigated") == "challenge":
-                            raise ApiError("HTTP 403，站点要求浏览器验证")
                         raise ApiError(f"全文 HTTP {code}")
                     if "text/html" in raw.headers.get("Content-Type", "").lower() and not landing:
                         parser = Citation()

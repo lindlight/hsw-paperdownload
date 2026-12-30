@@ -118,13 +118,17 @@ class Resolver:
         self.errors = []
         self.visited = set()
         self.tried_pmc = set()
+        self.challenged = set()
+
+    def retry_progress(self, _message):
+        self.log("正在重试当前来源…")
 
     def lookup(self, label, call):
         if label in self.disabled:
             self.errors.append(f"{label} 本批暂停")
             return None
         try:
-            return providers.retry_read(call, log=self.log)
+            return providers.retry_read(call, log=self.retry_progress)
         except ApiError as exc:
             if "HTTP 404" not in str(exc):
                 self.errors.append(f"{label} {exc}")
@@ -138,24 +142,32 @@ class Resolver:
         if not isinstance(url, str) or not url or url in self.visited:
             return None
         self.visited.add(url)
-        self.log(f"尝试 {name} PDF")
+        if not self.challenged:
+            self.log(f"尝试 {name} PDF")
         try:
-            providers.retry_read(lambda: public_pdf.fetch(url, self.target, self.max_mb), log=self.log)
+            providers.retry_read(lambda: public_pdf.fetch(url, self.target, self.max_mb), log=self.retry_progress)
             return name
         except ApiError as exc:
+            if isinstance(exc, providers.BrowserChallenge):
+                if exc.host in self.challenged:
+                    return None
+                self.challenged.add(exc.host)
             self.errors.append(f"{name} {exc}")
-            self.log(self.errors[-1])
+            if isinstance(exc, providers.BrowserChallenge) or "HTTP 403" in str(exc):
+                self.log("当前来源受限，正在尝试其他来源…")
+            else:
+                self.log("当前来源未取得 PDF，正在尝试其他来源…")
 
     def pmc(self, pmcid):
         if not pmcid or pmcid in self.tried_pmc:
             return None
         self.tried_pmc.add(pmcid)
         try:
-            LitSearch.download(pmcid, self.target, self.max_mb, log=self.log)
+            LitSearch.download(pmcid, self.target, self.max_mb, log=self.retry_progress)
             return "ChemCrow · PMC"
         except ApiError as exc:
             self.errors.append(str(exc))
-            self.log(str(exc))
+            self.log("PMC 归档未取得 PDF，正在尝试其他来源…")
 
     def native(self, p):
         doi = p.get("doi", "")
@@ -166,7 +178,9 @@ class Resolver:
             for server in servers:
                 link = self.lookup(server, lambda: rxiv_url(server.lower(), doi, **self.lookup_options))
                 if link:
-                    return self.pdf(server + " · 预印本", link)
+                    origin = self.pdf(server + " · 预印本", link)
+                    if origin:
+                        return origin
 
     def discover(self, p):
         doi = p.get("doi", "")

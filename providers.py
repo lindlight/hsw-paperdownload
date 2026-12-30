@@ -6,7 +6,7 @@ import tempfile
 import threading
 import time
 from contextlib import nullcontext
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from email.utils import parsedate_to_datetime
 from math import ceil
 from pathlib import Path
@@ -40,6 +40,14 @@ class ApiError(Exception):
     pass
 
 
+class BrowserChallenge(ApiError):
+    """Skip this PDF host without retrying or sleeping on a verification page."""
+    def __init__(self, host, code=None):
+        self.host = host
+        detail = f"HTTP {code}，站点要求浏览器验证" if code else "要求浏览器验证，已暂时跳过"
+        super().__init__(f"{host} {detail}")
+
+
 class TransientError(ApiError):
     """Safe to repeat an idempotent read, subject to its request budget."""
     def __init__(self, message, retry_after=0):
@@ -65,10 +73,13 @@ class _Window:
     until: float = 0
     strikes: int = 0
     successes: int = 0
+    pdf_until: float = 0
+    pdf_lock: threading.Lock = field(default_factory=threading.Lock)
 
 
 class RequestPacer:
     """One set of start times and backoffs for all jobs in the server process."""
+    pdf_challenge_seconds = 300
     gaps = {
         "api.semanticscholar.org": 1.15,
         "www.ebi.ac.uk": 0.35,
@@ -92,6 +103,23 @@ class RequestPacer:
                 remaining = window.until - self.clock()
                 if remaining > 60:
                     raise ApiError(f"{host} 限流等待中，{ceil(remaining)} 秒后可重试")
+
+    def pdf_lock(self, host):
+        # Serialize only the request up to its headers. Bodies can stream in parallel.
+        with self.lock:
+            return self.windows.setdefault(host, _Window()).pdf_lock
+
+    def check_pdf(self, host):
+        with self.lock:
+            window = self.windows.get(host)
+            if window and window.pdf_until > self.clock():
+                raise BrowserChallenge(host)
+
+    def pdf_challenge(self, host, code, retry_after):
+        with self.lock:
+            window = self.windows.setdefault(host, _Window())
+            window.pdf_until = self.clock() + max(self.pdf_challenge_seconds, retry_after)
+        raise BrowserChallenge(host, code)
 
     def wait(self, host, semantic=False):
         # Do not reserve future slots. A 429 can extend the wait for queued requests.

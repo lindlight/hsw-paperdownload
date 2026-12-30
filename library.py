@@ -1078,7 +1078,6 @@ class Library:
                     origin = self.fetch_file(records[wid], target)
                 return origin, ""
             except (ApiError, BudgetError, OSError) as exc:
-                self.log(str(exc))
                 return None, str(exc)
 
         files = run(fetch, selected)

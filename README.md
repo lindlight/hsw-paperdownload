@@ -119,6 +119,8 @@ ChemCrow 复用 model 段配置，单独生成一条英文查询并计入模型�
 
 单篇和批量下载都先复用本地文件，随后优先尝试后台已验证的链接和题录中的开放全文链接（Semantic Scholar、Europe PMC、OpenAlex 主发表位置）。已有链接无需 Semantic Scholar 密钥即可使用。同一篇论文的相同链接在一次检查或下载中只走一遍，临时网络错误仍按重试策略处理。
 
+外部全文链接返回浏览器验证页（响应头 cf-mitigated 为 challenge）时，程序立即切换来源。触发验证的主机暂停访问 5 分钟，若 Retry-After 要求更久则按其等待时间执行。冷却期间直接跳过该主机，不等待倒计时。跳转后只暂停实际触发验证的主机。后台 PDF 检查与单篇、批量下载共享当前进程的冷却状态，不影响题录检索和已入库文件。普通 403 仅跳过该链接。切换来源时页面显示进度，所有可用来源都失败后才在对应论文上显示具体原因。
+
 未取得 PDF 时继续尝试 [PMC 公开归档](https://pmc.ncbi.nlm.nih.gov/tools/pmcaws/)、[bioRxiv 和 medRxiv](https://api.biorxiv.org/) 预印本、Europe PMC 和 [PubMed 开放全文链接](https://www.ncbi.nlm.nih.gov/sites/books/NBK25499/)，必要时再批量向 Semantic Scholar 补查。免费文件校验通过后立即保存，即使 OpenAlex 有正式版也可能优先保存预印本。免费渠道都未取得文件时才使用 OpenAlex 内容接口下载或按 DOI 补查，两种请求均计入 OpenAlex 预算。实际下载来源显示在卡片上。
 
 网页在返回检索结果后继续在后台检查 PDF。此时可以查看摘要、勾选、批量下载或发起下一次检索。确认可用的论文会逐篇更新为「下载 PDF」，尚未确认时可用「查找 PDF」打开论文页面。点击下载时优先尝试已验证的免费直链，失败后继续尝试其他来源。命令行检索仍等待检查完成。
