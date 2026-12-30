@@ -11,6 +11,7 @@
 <header>
   <button id="home"><span class="book" aria-hidden="true"></span>文献助手</button>
   <div class="history">
+    <button id="library" aria-haspopup="dialog">我的文献库</button>
     <button id="history" aria-expanded="false" aria-controls="recent"><span class="clock" aria-hidden="true"></span>历史记录</button>
     <div id="recent" hidden></div>
   </div>
@@ -57,6 +58,17 @@
     <button id="resume" hidden>继续筛选</button>
   </section>
 </main>
+<dialog id="shelf" aria-labelledby="shelfTitle">
+  <div class="shelfRow"><h2 id="shelfTitle">我的文献库</h2>
+    <button id="closeShelf" aria-label="关闭文献库">关闭</button>
+  </div>
+  <input id="shelfQuery" type="search" placeholder="按 DOI、标题或作者查找" aria-label="查找已收录文献" maxlength="400">
+  <div class="shelfRow">
+    <span id="shelfStatus" role="status"></span>
+    <div><button id="prevPage">上一页</button><button id="nextPage">下一页</button></div>
+  </div>
+  <div id="shelfItems"></div>
+</dialog>
 <dialog id="pdfDialog" aria-labelledby="pdfHeading" aria-describedby="pdfMessage">
   <h2 id="pdfHeading"></h2>
   <p id="pdfMessage"></p>

@@ -6,7 +6,7 @@ from datetime import datetime
 from urllib.parse import quote
 
 
-ROUTES = {"local": "本地缓存", "keyword": "OpenAlex 关键词", "semantic": "OpenAlex 语义", "openalex_doi": "OpenAlex DOI",
+ROUTES = {"local": "历史题录", "catalog": "文献库", "keyword": "OpenAlex 关键词", "semantic": "OpenAlex 语义", "openalex_doi": "OpenAlex DOI",
           "chemcrow": "Europe PMC", "europepmc": "Europe PMC",
           "semantic_scholar": "Semantic Scholar"}
 CSV_NAME = "文献清单.csv"

@@ -1039,7 +1039,8 @@ class Joint(unittest.TestCase):
                     public_pdf.destination("https://" + host + "/paper.pdf")
             dns.assert_not_called()
 
-    @patch.dict(os.environ, SEARCH_HTTPS_PROXY="http://proxy.test:3128", SEMANTIC_SCHOLAR_API_KEY="offline")
+    @patch.dict(os.environ, SEARCH_HTTPS_PROXY="http://proxy.test:3128", SEMANTIC_SCHOLAR_API_KEY="offline",
+                LIBRARY_DIRECT_FALLBACK="0")
     def test_search_switches_on_transport_only_and_preserves_request(self):
         net = sources.SearchNetwork()
         result = response(body={"data": []})

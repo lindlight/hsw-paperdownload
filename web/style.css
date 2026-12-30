@@ -23,7 +23,18 @@ a:hover {text-decoration:underline}
 .book {display:flex;width:34px;height:34px;background:var(--accent);border-radius:10px;justify-content:center;align-items:center;gap:2px}
 .book::before,.book::after {content:"";background:#fff;border-radius:1px 3px 1px 1px;width:9px;height:14px;transform:skewY(12deg)}
 .book::after {transform:skewY(-12deg);border-radius:3px 1px 1px 1px}
-.history {position:relative;z-index:3}
+.history {position:relative;z-index:3;display:flex;align-items:center;gap:12px}
+#library {font-size:14px;color:var(--accent);font-weight:600}
+#shelf {color:inherit;width:min(720px,94vw);border:1px solid var(--line);border-radius:18px;padding:22px;max-height:86vh}
+#shelf::backdrop {background:#102f2b50}
+.shelfRow {display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap}
+#shelfQuery {width:100%;font:inherit;cursor:text;border:1px solid var(--line);padding:10px 14px;border-radius:10px;margin:16px 0}
+#shelfStatus,#shelfItems p {font-size:14px;color:var(--muted)}
+#shelf button {font-size:14px;color:var(--accent);padding:4px 7px}
+#shelfItems {overflow:auto;max-height:54vh;overflow-wrap:anywhere}
+#shelfItems section {border-top:1px solid var(--line);margin-top:14px;padding-top:14px}
+#shelfItems a {display:inline-block;margin-right:14px;font-size:14px;font-weight:600}
+@media(max-width:400px) {.history {gap:4px} #home {font-size:16px;gap:6px} #history .clock {display:none}}
 #history {gap:8px;color:var(--muted);font-size:14px;padding:8px}
 .clock {border:1.6px solid;border-radius:50%;width:16px;height:16px;position:relative}
 .clock::after {content:"";position:absolute;top:2px;left:6px;width:4px;height:5px;border-left:1.5px solid;border-bottom:1.5px solid;transform:skewY(22deg)}

@@ -2,7 +2,7 @@ const $ = id => document.getElementById(id)
 const form = document.querySelector("form")
 const question = $("question")
 const selected = new Set()
-const sourceNames = {local:"本地缓存", keyword:"OpenAlex 关键词", semantic:"OpenAlex 语义", openalex_doi:"OpenAlex DOI", chemcrow:"Europe PMC",
+const sourceNames = {local:"历史题录", catalog:"文献库", keyword:"OpenAlex 关键词", semantic:"OpenAlex 语义", openalex_doi:"OpenAlex DOI", chemcrow:"Europe PMC",
   europepmc:"Europe PMC", semantic_scholar:"Semantic Scholar"}
 
 function needsOpenAlex(p) {
@@ -116,7 +116,7 @@ async function saveSingle(p, cached) {
     saveBlob(file, p.pdf_filename)
     const origin = p.pdf_source || "未记录"
     pdfDialog("PDF 已发送至浏览器", p.pdf_filename,
-      cached ? "本地缓存 · 原下载来源为 " + origin : "下载来源 · " + origin)
+      cached ? "来自文献库 · 原下载来源为 " + origin : "已收入文献库 · 下载来源为 " + origin)
   } catch (error) {
     pdfDialog("下载失败", error.message)
   } finally {
@@ -140,7 +140,7 @@ function pdfAction(p, lookupUrl) {
   const actions = element("div", null, "pdfAction")
   const saved = p.pdf === "saved"
   if (saved) {
-    if (p.pdf_source) actions.append(element("small", "下载来源 · " + p.pdf_source))
+    actions.append(element("small", (p.in_library ? "已入库" : "历史文件") + (p.pdf_source ? " · " + p.pdf_source : "")))
     actions.append(link("打开 PDF ↗", pdfUrl(p)))
   } else if (p.pdf_hint && p.pdf === "ready") {
     actions.append(element("small", "可用来源 · " + p.pdf_hint))
@@ -183,7 +183,7 @@ function selection() {
   const details = []
   if (selected.size) details.push("ZIP 内含按 DOI 命名的 PDF 和 CSV 清单")
   if (used) details.push("尝试获取 " + used + " 份 PDF")
-  if (saved) details.push("复用本地 " + saved + " 份")
+  if (saved) details.push("从文献库读取 " + saved + " 份")
   if (capped) details.push("受本批数量或 OpenAlex 预算限制")
   if (needs.some(p => selected.has(p.id) && p.alternative_pdf))
     details.push("优先免费来源，未取得 PDF 时再尝试 OpenAlex")
@@ -498,6 +498,54 @@ $("all").onchange = () => {
 $("download").onclick = () => submit("download")
 $("resume").onclick = () => submit("resume")
 $("home").onclick = () => openQuery("")
+let shelfOffset = 0, shelfRequest = 0, shelfTimer
+async function showShelf(offset) {
+  const seq = ++shelfRequest
+  const list = $("shelfItems")
+  $("shelfStatus").textContent = "正在读取文献库…"
+  $("prevPage").disabled = $("nextPage").disabled = true
+  try {
+    const params = new URLSearchParams({q:$("shelfQuery").value.trim(), offset})
+    const {total, items} = await request("/library?" + params)
+    if (seq !== shelfRequest) return
+    shelfOffset = offset
+    $("shelfStatus").textContent = total ? (offset+1) + "–" + (offset+items.length) + " / " + total + " 篇" :
+      params.get("q") ? "库中没有匹配的文献" : "下载成功的 PDF 会自动收录到这里"
+    $("prevPage").disabled = offset === 0
+    $("nextPage").disabled = offset + items.length >= total
+    list.replaceChildren()
+    list.scrollTop = 0
+    for (const item of items) {
+      const block = element("section")
+      const url = "/library/" + item.key
+      block.append(element("strong", item.title), element("p",
+        [item.title !== item.doi && item.doi, item.year, item.origin, item.added.slice(0,10) + " 入库"].filter(Boolean).join(" · ")))
+      block.append(item.available ? link("打开 PDF ↗", url) : element("span", "文件缺失，请重新下载"))
+      item.attachments.forEach((name,i) => {
+        const a = link("附件 " + (i+1) + " · " + name.split(".").pop().toUpperCase(), url + "?attachment=" + encodeURIComponent(name))
+        a.title = name
+        a.download = name
+        block.append(a)
+      })
+      list.append(block)
+    }
+  } catch (error) {
+    if (seq === shelfRequest) $("shelfStatus").textContent = error.message
+  }
+}
+$("library").onclick = () => {
+  historyMenu(false)
+  $("shelf").showModal()
+  $("shelfQuery").focus()
+  showShelf(0)
+}
+$("closeShelf").onclick = () => $("shelf").close()
+$("shelfQuery").oninput = () => {
+  clearTimeout(shelfTimer)
+  shelfTimer = setTimeout(() => showShelf(0), 200)
+}
+$("prevPage").onclick = () => showShelf(Math.max(0, shelfOffset - 25))
+$("nextPage").onclick = () => showShelf(shelfOffset + 25)
 $("history").onclick = () => historyMenu($("recent").hidden)
 document.addEventListener("click",e => {
   if (!e.target.closest(".history")) historyMenu(false)

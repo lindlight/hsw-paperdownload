@@ -52,7 +52,8 @@ def clean(text):
 
 def doi(text):
     value = re.sub(r"^(?:https?://(?:dx\.)?doi\.org/|doi:\s*)", "", str(text or "").strip().lower())
-    return value if re.fullmatch(r"10\.\d{1,9}/[^\s?#\\]{1,300}", value) else ""
+    # Some legacy Wiley SICI suffixes end in a literal '#', escaped as %23 in URLs.
+    return value if re.fullmatch(r"10\.\d{1,9}/[^\s?#\\]{1,300}#?", value) else ""
 
 
 def identifier(kind, value):

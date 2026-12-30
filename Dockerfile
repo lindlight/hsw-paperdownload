@@ -4,7 +4,7 @@ ENV PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1
 WORKDIR /app
 COPY requirements.txt ./
 RUN python -m pip install --no-cache-dir --only-binary=:all: -r requirements.txt
-COPY app.py batch_export.py library.py providers.py settings.py test_library.py test_chemcrow.py ./
+COPY app.py batch_export.py library.py providers.py settings.py test_library.py test_chemcrow.py test_catalog.py ./
 COPY chemcrow_tools/ chemcrow_tools/
 COPY web/ web/
 

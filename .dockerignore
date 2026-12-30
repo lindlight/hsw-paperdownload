@@ -10,6 +10,7 @@
 !settings.py
 !test_library.py
 !test_chemcrow.py
+!test_catalog.py
 !requirements.txt
 !web/
 !web/index.html

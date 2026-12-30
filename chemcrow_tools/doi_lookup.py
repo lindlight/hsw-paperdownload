@@ -18,7 +18,7 @@ def parse(question):
     text = re.sub(r"[,;|](?=" + PREFIX + r"10\.\d+(?:/|%2f))", " ", question, flags=re.I)
     valid, invalid = [], []
     for raw in TOKEN.findall(text):
-        value = unquote(re.split(r"[?#]", raw, 1)[0]).rstrip(".,;:'”’")
+        value = unquote(re.split(r"\?|#(?=.)", raw, 1)[0]).rstrip(".,;:'”’")
         for start, end in (("(", ")"), ("[", "]"), ("<", ">")):
             while value.endswith(end) and value.count(end) > value.count(start):
                 value = value[:-1]

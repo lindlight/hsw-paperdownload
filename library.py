@@ -1,5 +1,5 @@
 import json
-import os
+import tempfile
 import re
 import sqlite3
 import threading
@@ -13,6 +13,7 @@ from pathlib import Path
 import providers
 import chemcrow_tools as cc
 from chemcrow_tools import LitSearch, sources, fulltext, doi_lookup
+from chemcrow_tools.catalog import Catalog, reference
 from chemcrow_tools.titles import title_fields
 from providers import ApiError, BudgetError
 from settings import DATA, digest
@@ -104,6 +105,7 @@ class Library:
         self.folder = Path(root) / digest(self.research["name"].strip())[:16]
         self.pdf_dir = self.folder / "pdf"
         self.pdf_dir.mkdir(parents=True, exist_ok=True)
+        self.catalog = Catalog(root, cfg.get("owner", ""))
         self.db = sqlite3.connect(self.folder / "library.sqlite", timeout=10)
         self.db.row_factory = sqlite3.Row
         self.db.executescript(SCHEMA)
@@ -122,6 +124,7 @@ class Library:
 
     def __exit__(self, *args):
         self.workers.shutdown()
+        self.catalog.close()
         self.db.close()
         self.usage.close()
 
@@ -339,6 +342,18 @@ class Library:
         """Reuse positive matches only, including papers from other visible queries."""
         found = {row[0] for row in self.db.execute("SELECT doi FROM records WHERE stage='include'")}
         remaining = set(dois) - found
+        for doi in sorted(remaining):
+            stored = self.catalog.find(doi, verify=True)
+            if not stored:
+                continue
+            self.catalog.claim_public(stored)
+            paper = json.loads(stored["paper"])
+            with self.db:
+                self.ingest(paper, {"route": "catalog"})
+                row = self.db.execute("SELECT id,stage FROM records WHERE doi=?", (doi,)).fetchone()
+                if row and row["stage"] in ("pending", "review"):
+                    self.decide(row["id"], "include", "文献库 DOI 精确匹配，已收录全文。")
+                    remaining.discard(doi)
         for name in self.cfg.get("doi_cache_names", []):
             if not remaining:
                 break
@@ -349,25 +364,25 @@ class Library:
             marks = ",".join("?" for _ in remaining)
             try:
                 with closing(sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True, timeout=1)) as db:
-                    rows = db.execute(f"""SELECT doi, paper, sources, pdf FROM records
+                    rows = db.execute(f"""SELECT doi, paper, sources FROM records
                                           WHERE stage <> 'exclude' AND paper IS NOT NULL
                                           AND doi IN ({marks})""", tuple(remaining)).fetchall()
             except sqlite3.Error:
                 continue  # An unavailable historical library must not block online lookup.
-            for doi, data, hits, status in rows:
+            for doi, data, hits in rows:
                 paper = json.loads(data)
                 wid = paper["id"]
                 if sources.doi(paper.get("doi")) != doi or not re.fullmatch(r"(?:W|L|PMC)\d+", wid):
                     continue
                 paper.pop("score", None)
-                origin = paper.pop("pdf_source", None)
+                paper.pop("pdf_source", None)
                 with self.db:
                     self.ingest(paper, {"route": "local"})
                     row = self.db.execute("SELECT id,stage FROM records WHERE doi=?", (doi,)).fetchone()
                     if not row or row["id"] != wid:
                         continue
                     if row["stage"] != "include":
-                        self.decide(wid, "include", "本地缓存的 DOI 与输入完全匹配，未进行主题评分。")
+                        self.decide(wid, "include", "历史题录的 DOI 与输入完全匹配，未进行主题评分。")
                     routes = [{"route": "local"}]
                     for hit in json.loads(hits or "[]"):
                         route = {"route": hit.get("route")}
@@ -375,21 +390,12 @@ class Library:
                             routes.append(route)
                     self.db.execute("UPDATE records SET sources=? WHERE id=?", (dumps(routes), wid))
                     remaining.discard(doi)
-                    # Reuse an existing file without copying its bytes or modifying the old library.
-                    cached = folder / "pdf" / (wid + ".pdf")
-                    if status == "saved" and cached.is_file() and not cached.is_symlink():
-                        try:
-                            os.link(cached, self.file_path(wid))
-                        except OSError:
-                            continue  # Not all bind mounts support hard links.
-                        self.db.execute("""UPDATE records SET pdf='saved',paper=json_set(paper,'$.pdf_source',?)
-                                           WHERE id=?""", (origin, wid))
         return set(dois) - remaining
 
     def retrieve_dois(self, targets, retry_routes):
         self.put("targets", targets)
         errors = (self.get("summary") or {}).get("doi_errors", {}) if retry_routes else {}
-        self.log("检查本地 DOI 缓存")
+        self.log("正在查询文献库和历史题录")
         cached = self.cache_dois(targets["dois"])
         online = [d for d in targets["dois"] if d not in cached]
         matched = set(cached)
@@ -901,6 +907,11 @@ class Library:
         self.counts["pdf_oa_requests"] = self.counts["openalex"] - before
 
     def file_path(self, wid):
+        row = self.db.execute("SELECT doi FROM records WHERE id=?", (wid,)).fetchone()
+        if row:
+            stored = self.catalog.find(sources.doi(row[0]) or "id:" + wid, verify=True)
+            if stored:
+                return self.catalog.path(stored)
         return self.pdf_dir / (wid + ".pdf")
 
     def openalex_file(self, paper, target):
@@ -953,6 +964,11 @@ class Library:
         if not selected:
             return
 
+        with tempfile.TemporaryDirectory(dir=self.catalog.base) as staging:
+            self._download_files(records, selected, Path(staging))
+
+    def _download_files(self, records, selected, staging):
+        paths = {wid: staging / (wid + ".pdf") for wid in selected}
         # Honour selection order for explicit budgets. Otherwise overlap at most three files.
         parallel = self.limits["openalex_per_run"] == self.limits["openalex_per_day"] == "auto"
         run = self.workers.map if parallel and len(selected) > 1 else map
@@ -961,38 +977,43 @@ class Library:
         def try_free(wid):
             self.log(f"下载 {wid} · PDF")
             try:
-                return self._free_file(records[wid], self.file_path(wid))
+                return self._free_file(records[wid], paths[wid])
             except (ApiError, BudgetError, OSError) as exc:
                 return None, str(exc)
 
         if self.multi_source and len(selected) > 1:
-            todo = [wid for wid in selected if not self.file_path(wid).is_file()]
+            todo = selected
             attempts = dict(zip(todo, run(try_free, todo)))
             missing = [records[wid] for wid, (resolver, origin) in attempts.items() if resolver and not origin]
             self.prepare_scholar_links(missing, None)
 
         def fetch(wid):
-            target = self.file_path(wid)
-            if wid not in attempts and target.is_file():
-                return False, records[wid].get("pdf_source"), ""
+            target = paths[wid]
             try:
                 if wid in attempts:
                     resolver, origin = attempts[wid]
                     if resolver is None:
-                        return True, None, origin
+                        return None, origin
                     if not origin:
                         origin = self.fetch_file(records[wid], target, resolver)
                 else:
                     self.log(f"下载 {wid} · PDF")
                     origin = self.fetch_file(records[wid], target)
-                return True, origin, ""
+                return origin, ""
             except (ApiError, BudgetError, OSError) as exc:
                 self.log(str(exc))
-                return True, None, str(exc)
+                return None, str(exc)
 
         files = run(fetch, selected)
-        for index, (wid, (needed, origin, error)) in enumerate(zip(selected, files), 1):
-            self.counts["downloads"] += int(needed)
+        for index, (wid, (origin, error)) in enumerate(zip(selected, files), 1):
+            if not error:
+                try:
+                    paper = json.loads(self.db.execute("SELECT paper FROM records WHERE id=?", (wid,)).fetchone()[0])
+                    self.catalog.store(paper, paths[wid], origin)
+                except (ValueError, OSError, sqlite3.Error) as exc:
+                    error = "文献入库失败 · " + type(exc).__name__
+                    origin = None
+            self.counts["downloads"] += 1
             self.counts["failed"] += int(bool(error))
             status = "failed" if error else "saved"
             with self.db:
@@ -1023,6 +1044,15 @@ class Library:
 
     def results(self):
         papers = self.records(included_only=True)
+        targets = self.get("targets") or {}
+        if targets.get("mode") == "doi":
+            by_doi = {p["doi"]: p for p in papers}
+            papers = [by_doi[d] for d in targets["dois"] if d in by_doi]
+        else:
+            papers.sort(key=lambda p: (-p.get("score", -1), -len({s.get("route") for s in p["sources"]}),
+                                       -(p.get("year") or 0), p["id"]))
+            count = (targets or self.get(self.plan_key) or {}).get("count")
+            papers = papers[:count or None]
         for p in papers:
             # Also format historical titles without rewriting the stored records.
             if not p.get("title_parts") and ("<" in p["title"] or "&" in p["title"]):
@@ -1039,16 +1069,12 @@ class Library:
                 p["pdf"] = "missing"
             if p["alternative_pdf"] and p["pdf"] == "missing":
                 p["pdf"] = "lookup"
-            if p["pdf"] == "saved" and not self.file_path(p["id"]).is_file():
+            stored = self.catalog.find(reference(p), verify=True)
+            if stored:
+                p.update(pdf="saved", pdf_source=stored["origin"], error="", in_library=True)
+            elif p["pdf"] == "saved" and not (self.pdf_dir / (p["id"] + ".pdf")).is_file():
                 p["pdf"] = "ready"
-        targets = self.get("targets") or {}
-        if targets.get("mode") == "doi":
-            by_doi = {p["doi"]: p for p in papers}
-            return [by_doi[d] for d in targets["dois"] if d in by_doi]
-        papers.sort(key=lambda p: (-p.get("score", -1), -len({s.get("route") for s in p["sources"]}),
-                                   -(p.get("year") or 0), p["id"]))
-        count = (targets or self.get(self.plan_key) or {}).get("count")
-        return papers[:count or None]
+        return papers
 
     def run(self, action, selected=None, *, defer_pdf=False):
         status = "已完成"

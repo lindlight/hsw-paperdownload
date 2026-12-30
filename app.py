@@ -13,10 +13,12 @@ import webbrowser
 import zipfile
 from contextlib import closing, contextmanager
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from urllib.parse import parse_qs, urlsplit
+from pathlib import Path
+from urllib.parse import parse_qs, quote, urlsplit
 
 from batch_export import Batch, pdf_name, search_csv
 from chemcrow_tools import doi_lookup
+from chemcrow_tools.catalog import Catalog, history_files, import_files, manifest_files
 from library import Library, dumps
 from providers import ApiError, BudgetError
 from settings import DATA, ROOT, config, digest
@@ -62,6 +64,7 @@ def recent_queries(scope=""):
 
 def query_config(qid, question):
     cfg = config()
+    cfg["owner"] = qid[:-24] if len(qid) == 56 else ""
     if qid != "original":
         cfg["research"] = dict(name="检索 · " + qid, question=question, include="", exclude="", terms="", seeds="")
     return cfg
@@ -253,7 +256,7 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("X-Content-Type-Options", "nosniff")
         self.send_header("Content-Security-Policy", "default-src 'self'; frame-ancestors 'none'; base-uri 'none'")
         if attachment:
-            self.send_header("Content-Disposition", f'attachment; filename="{attachment}"')
+            self.send_header("Content-Disposition", "attachment; filename*=UTF-8''" + quote(attachment, safe=""))
         self.end_headers()
 
     def respond(self, obj, code=200):
@@ -277,6 +280,22 @@ class Handler(BaseHTTPRequestHandler):
         params = parse_qs(urlsplit(self.path).query)
         qid = params.get("id", [""])[0]
         try:
+            if path == "/library":
+                offset = int(params.get("offset", ["0"])[0])
+                if not 0 <= offset <= 100000000:
+                    raise ValueError("无效页码")
+                with closing(Catalog(DATA, self.scope())) as catalog:
+                    return self.respond(catalog.page(params.get("q", [""])[0][:400], offset))
+            if re.fullmatch(r"/library/[0-9]{1,18}", path):
+                name = params.get("attachment", [""])[0]
+                with closing(Catalog(DATA, self.scope())) as catalog:
+                    file = catalog.open_item(int(path.split("/")[-1]), name)
+                if not file:
+                    return self.send_error(404)
+                with file.open("rb") as stream:
+                    mime = "application/octet-stream" if name else "application/pdf"
+                    self.headers_for(200, mime, file.stat().st_size, name)
+                    return shutil.copyfileobj(stream, self.wfile)
             if path == "/state":
                 return self.respond(state(qid, self.scope()))
             if path == "/search.csv":
@@ -302,10 +321,13 @@ class Handler(BaseHTTPRequestHandler):
                 file = ROOT / "web" / (path[1:] or "index.html")
             elif re.fullmatch(r"/pdf/(?:W|PMC|L)[0-9]+\.pdf", path):
                 with Library(cfg) as lib:
-                    file = lib.pdf_dir / path[5:]
+                    wid = path[5:-4]
+                    if not any(p["id"] == wid and p["pdf"] == "saved" for p in lib.results()):
+                        return self.send_error(404)
+                    file = lib.file_path(wid)
             else:
                 return self.send_error(404)
-            if not file.is_file():
+            if not file.is_file() or file.is_symlink():
                 return self.send_error(404)
             mime = mimetypes.guess_type(file.name)[0]
             if file.suffix == ".js":
@@ -332,18 +354,32 @@ class Handler(BaseHTTPRequestHandler):
             self.respond({"error": "请求参数无效"}, 400)
 
 
+def import_history(cfg):
+    files = history_files(DATA, cfg["research"]["name"])
+    print("历史文献入库", import_files(DATA, files), flush=True)
+
+
 def main():
     parser = argparse.ArgumentParser(description="本地研究文献库")
-    parser.add_argument("action", nargs="?", default="web", choices=("web", "status", *ACTIONS))
+    parser.add_argument("action", nargs="?", default="web", choices=("web", "status", "import-library", *ACTIONS))
+    parser.add_argument("--manifest-dir", type=Path, help="按指定目录的 completion.csv 导入正文和已确认附件")
     parser.add_argument("--port", type=int, default=8765)
     parser.add_argument("--host", default="127.0.0.1")
     parser.add_argument("--public-host", help="公网 HTTP 入口的主机名和端口，按浏览器隔离记录")
     parser.add_argument("--no-browser", action="store_true")
     args = parser.parse_args()
     cfg = config()
-    if args.action == "web":
+    if args.action == "import-library":
+        with exclusive():
+            import_history(cfg)
+            if args.manifest_dir:
+                print("清单入库", import_files(DATA, manifest_files(args.manifest_dir)))
+    elif args.action == "web":
+        # Complete schema migration before the deployment health check. Large imports are resumable.
+        Catalog(DATA).close()
         with ThreadingHTTPServer((args.host, args.port), Handler) as server:
             server.public_host = args.public_host
+            threading.Thread(target=import_history, args=(cfg,), daemon=True).start()
             address = f"http://127.0.0.1:{server.server_port}"
             print("文献库", address, "按 Ctrl+C 关闭", flush=True)
             if not args.no_browser:
