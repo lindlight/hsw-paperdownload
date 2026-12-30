@@ -54,8 +54,10 @@ jobs:
           printf '%s\n' "$DEPLOY_KEY" > "$key"
           printf '%s\n' "$DEPLOY_KNOWN_HOSTS" > "$hosts"
           unset DEPLOY_KEY
+          extra=()
+          if [[ -f batch_export.py ]]; then extra+=(batch_export.py); fi
           git archive --format=zip -o "$RUNNER_TEMP/app.zip" HEAD -- \
-            app.py library.py providers.py settings.py requirements.txt web chemcrow_tools
+            app.py library.py providers.py settings.py requirements.txt web chemcrow_tools "${extra[@]}"
           latest=$(gh api "repos/$GITHUB_REPOSITORY/commits/main" --jq .sha)
           if [[ "$latest" != "$GITHUB_SHA" ]]; then
             echo "A newer main commit is available. Skipping this revision."

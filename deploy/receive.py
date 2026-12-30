@@ -11,7 +11,7 @@ import time
 import urllib.request
 import zipfile
 
-ROOT = Path.home() / "hsw-paperdownload"
+ROOT = Path(__file__).resolve().parents[1]
 SERVICE = "hsw-paperdownload"
 PYTHON = ROOT / ".runtime/bin/python"
 FILES = ("app.py", "library.py", "providers.py", "settings.py", "requirements.txt",
@@ -43,7 +43,7 @@ def restart():
 
 def deploy(stage):
     with zipfile.ZipFile(stage / "app.zip") as archive:
-        if any(Path(name).parts[0] not in FILES or ".." in Path(name).parts
+        if any(Path(name).parts[0] not in (*FILES, "batch_export.py") or ".." in Path(name).parts
                for name in archive.namelist()):
             raise ValueError("Unexpected deployment path")
         archive.extractall(stage)
@@ -54,14 +54,18 @@ def deploy(stage):
     shutil.copyfile(ROOT / "config/config.json", stage / "config/config.json")
     subprocess.run([PYTHON, "-c", "import app, settings; settings.config()"],
                    cwd=stage, check=True)
+    files = list(FILES)
+    if (stage / "batch_export.py").exists():
+        files.append("batch_export.py")
     backup = stage / "backup"
     backup.mkdir()
     with (ROOT / "data/job.lock").open("a+b") as lock:
         subprocess.run(["flock", "-w", "900", str(lock.fileno())], pass_fds=[lock.fileno()], check=True)
         moved = []
         try:
-            for name in FILES:
-                (ROOT / name).rename(backup / name)
+            for name in files:
+                if (ROOT / name).exists():
+                    (ROOT / name).rename(backup / name)
                 moved.append(name)
                 (stage / name).rename(ROOT / name)
             restart()
@@ -69,7 +73,8 @@ def deploy(stage):
             for name in reversed(moved):
                 if (ROOT / name).exists():
                     (ROOT / name).rename(stage / name)
-                (backup / name).rename(ROOT / name)
+                if (backup / name).exists():
+                    (backup / name).rename(ROOT / name)
             restart()
             raise
 
@@ -78,7 +83,7 @@ if __name__ == "__main__":
     if not re.fullmatch(r"deploy [0-9a-f]{40}", os.getenv("SSH_ORIGINAL_COMMAND", "")):
         sys.exit("Expected a deployment revision")
     os.umask(0o077)
-    with tempfile.TemporaryDirectory(dir=ROOT.parent) as temp:
+    with tempfile.TemporaryDirectory(dir=ROOT) as temp:
         stage = Path(temp)
         with (stage / "app.zip").open("wb") as output:
             shutil.copyfileobj(sys.stdin.buffer, output)
