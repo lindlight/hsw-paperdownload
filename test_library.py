@@ -482,6 +482,25 @@ class Workflow(unittest.TestCase):
         self.assertEqual(item["pdf_source"], "ChemCrow · PMC")
         self.assertEqual(item["sources"][0]["route"], "semantic")
 
+    def test_browser_zip_count_includes_cached_papers_and_excludes_failures(self):
+        import app
+        papers = [dict(paper(i), pdf="saved") for i in range(1, 9)]
+        files = MagicMock()
+        files.file_path.return_value = self.root / "cached.pdf"
+        files.file_path.return_value.write_bytes(b"%PDF-cached")
+        for saved in (8, 5, 0):
+            files.downloadable_results.return_value = {
+                p["id"]: dict(p, pdf="saved" if i < saved else "failed") for i, p in enumerate(papers)}
+            handler = MagicMock()
+            handler.wfile = io.BytesIO()
+            with patch("app.Library") as library:
+                library.return_value.__enter__.return_value = files
+                app.Handler.archive(handler, self.cfg, [p["id"] for p in papers])
+            self.assertEqual(handler.headers_for.call_args.kwargs["pdf_count"], saved)
+            with zipfile.ZipFile(handler.wfile) as archive:
+                self.assertEqual(sum(name.endswith(".pdf") for name in archive.namelist()), saved)
+                self.assertEqual(sum(name.endswith(".csv") for name in archive.namelist()), 1)
+
     def test_zip_one_folder_named_pdf_and_manifest(self):
         import app
         with self.lib.db:

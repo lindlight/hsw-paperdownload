@@ -12,6 +12,7 @@ function needsOpenAlex(p) {
 let current = location.hash.slice(1)
 let state, timer, batch, single, sending = false, exporting = false
 let refreshId = 0
+let downloadNotice = ""
 
 function element(tag, text, cls) {
   const node = document.createElement(tag)
@@ -49,15 +50,51 @@ function downloadResult(id) {
   return state.papers.find(p => p.id === id) || state.job.downloads?.find(p => p.id === id)
 }
 
-function finishBatch() {
-  const papers = batch.map(downloadResult).filter(Boolean)
+function downloadSummary(count, total) {
+  return "下载 " + count + " 篇，失败 " + (total - count) + " 篇"
+}
+
+async function finishBatch() {
+  const ids = [...new Set(batch)]
+  const papers = ids.map(downloadResult).filter(Boolean)
   batch = null
-  if (!papers.length) return
+  if (!papers.length) {
+    downloadNotice = downloadSummary(0, ids.length) + "。未找到本批文献，请重新选择"
+    render()
+    return
+  }
   const saved = papers.filter(p => p.pdf === "saved")
   const a = savedLink(papers.map(p => p.id), saved.length)
+  a.onclick = event => {
+    event.preventDefault()
+    if (!sending && !state.busy) saveBatch(a, saved, ids.length)
+  }
   $("archive").replaceChildren(a)
-  for (const p of saved) selected.delete(p.id)
-  a.click()
+  await saveBatch(a, saved, ids.length)
+}
+
+async function saveBatch(a, saved, total) {
+  sending = true
+  downloadNotice = "正在接收 ZIP…"
+  render()
+  try {
+    const response = await fetch(a.href)
+    if (!response.ok || !response.headers.get("content-type")?.startsWith("application/zip"))
+      throw Error("无法获取 ZIP")
+    const count = Number(response.headers.get("X-PDF-Count") ?? saved.length)
+    const file = await response.blob()
+    if (!file.size || !Number.isInteger(count) || count < 0 || count > total)
+      throw Error("下载内容异常")
+    const name = response.headers.get("content-disposition")?.match(/Literature_\d{8}_\d{6}\.zip/)?.[0]
+    saveBlob(file, name || "Literature.zip")
+    downloadNotice = downloadSummary(count, total)
+    for (const p of saved) selected.delete(p.id)
+  } catch {
+    downloadNotice = downloadSummary(0, total) + "。ZIP 接收失败，请点击「保存 ZIP」重试"
+  } finally {
+    sending = false
+    render()
+  }
 }
 
 function pdfUrl(p) {
@@ -108,21 +145,23 @@ $("exportCsv").onclick = async () => {
 
 async function saveSingle(p, cached) {
   sending = true
+  downloadNotice = "正在接收 PDF…"
   render()
   try {
     if (p?.pdf !== "saved") throw Error(p?.error || state.job.message || "未能获取 PDF，请重试")
-    $("notice").textContent = "正在接收 PDF…"
     const response = await fetch(pdfUrl(p))
     if (!response.ok || !response.headers.get("content-type")?.startsWith("application/pdf"))
       throw Error("无法读取 PDF，请刷新后重试")
     const file = await response.blob()
     if (!file.size) throw Error("PDF 文件为空，请重试")
     saveBlob(file, p.pdf_filename)
+    downloadNotice = downloadSummary(1, 1)
     const origin = p.pdf_source || "未记录"
     const destination = state.shared_downloads ? "共享文献库" : "文献库"
     pdfDialog("PDF 已发送至浏览器", p.pdf_filename,
       cached ? "来自文献库 · 原下载来源为 " + origin : "已收入" + destination + " · 下载来源为 " + origin)
   } catch (error) {
+    downloadNotice = downloadSummary(0, 1)
     pdfDialog("下载失败", error.message)
   } finally {
     sending = false
@@ -329,8 +368,9 @@ function render() {
   const ownJob = state.job.action
   const previous = state.summary.status === "已完成" ? "" : state.summary.status
   const recovery = !state.busy && state.recovery
-  $("notice").textContent = state.busy && !ownJob ? "正在完成另一项任务…" :
-    recovery ? recoveryMessage(recovery) : state.job.message || previous || ""
+  const progress = state.busy && !ownJob ? "正在完成另一项任务…" :
+    recovery ? recoveryMessage(recovery) : state.job.message || ""
+  $("notice").textContent = [downloadNotice, progress].filter(Boolean).join("。") || previous || ""
   $("notice").classList.toggle("running", state.busy || Boolean(recovery))
   const retry = $("retryRoutes")
   const routes = state.retryable || []
@@ -415,7 +455,6 @@ function renderPapers(locked, interrupted, exact) {
   }
   $("resume").hidden = !state.pending || locked || Boolean(state.recovery)
   $("resume").textContent = "继续筛选剩余 " + state.pending + " 篇"
-  if (batch && !state.busy) finishBatch()
   selection()
 }
 
@@ -440,7 +479,8 @@ async function refresh(fill = false, polling = false) {
       const paper = downloadResult(single)
       single = null
       await saveSingle(paper, false)
-    } else render()
+    } else if (batch && !state.busy) await finishBatch()
+    else render()
     if (state.busy || state.checking_pdf || state.recovery) timer = setTimeout(() => refresh(false, true), state.busy ? 800 : 1500)
   } catch (error) {
     if (current !== id || requestId !== refreshId) return
@@ -501,6 +541,7 @@ function confirmHistoryDelete(id, label) {
 
 function openQuery(id) {
   historyMenu(false)
+  downloadNotice = ""
   current = id
   history.replaceState(null, "", location.pathname + (id ? "#" + id : ""))
   question.value = ""
@@ -517,6 +558,7 @@ function openQuery(id) {
 
 async function submit(action, routes, paperId) {
   if (sending || state?.busy || single) return
+  downloadNotice = ""
   clearTimeout(timer)
   refreshId++
   sending = true

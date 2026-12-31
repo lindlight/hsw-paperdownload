@@ -181,7 +181,8 @@ def background(action, cfg, selected):
                     job["downloads"] = [dict(id=wid, pdf=p["pdf"], error=p.get("error"),
                                              pdf_filename=pdf_name(p, set()), pdf_source=p.get("pdf_source"))
                                         for wid in selected if (p := files.get(wid))]
-                    job["message"] = "。".join([f"新下载 {lib.counts['saved']} 篇，失败 {lib.counts['failed']} 篇", *lib.warnings])
+                    # Only the initiating browser knows whether the transfer succeeded.
+                    job["message"] = "。".join(lib.warnings)
             if action in ("ask", "resume", "retry") and (lib.deferred or lib.pdf_candidates()):
                 task = FollowUp(lib.deferred)
                 with checks_lock:
@@ -294,10 +295,12 @@ class Handler(BaseHTTPRequestHandler):
         self.new_session = secrets.token_hex(32)
         return digest(self.new_session)[:32]
 
-    def headers_for(self, status, mime, size, attachment=None, *, inline=None):
+    def headers_for(self, status, mime, size, attachment=None, *, inline=None, pdf_count=None):
         self.send_response(status)
         self.send_header("Content-Type", mime)
         self.send_header("Content-Length", str(size))
+        if pdf_count is not None:
+            self.send_header("X-PDF-Count", str(pdf_count))
         self.send_header("Cache-Control", "no-store")
         if self.new_session:
             self.send_header("Set-Cookie", f"hsw_papers={self.new_session}; Path=/; HttpOnly; SameSite=Lax; Max-Age=2592000")
@@ -318,7 +321,8 @@ class Handler(BaseHTTPRequestHandler):
             batch = Batch(lib, ids)
             with zipfile.ZipFile(stream, "w") as archive:
                 batch.archive(archive)
-            self.headers_for(200, "application/zip", stream.tell(), batch.folder + ".zip")
+            self.headers_for(200, "application/zip", stream.tell(), batch.folder + ".zip",
+                             pdf_count=len(batch.pdfs))
             stream.seek(0)
             shutil.copyfileobj(stream, self.wfile)
 
